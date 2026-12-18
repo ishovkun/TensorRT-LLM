@@ -16,6 +16,7 @@
 
 import itertools
 import re
+from dataclasses import dataclass, field, replace
 from typing import Any, Collection, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from tensorrt_llm.logger import logger
@@ -32,7 +33,8 @@ def _in_ranges(value: Optional[int], ranges: Sequence[IntRange]) -> bool:
     )
 
 
-class _Rule(NamedTuple):
+@dataclass
+class _Rule:
     """A rule with the conditions of the rules above it."""
 
     where: str
@@ -42,9 +44,11 @@ class _Rule(NamedTuple):
     steps: Optional[Tuple[IntRange, ...]] = None
     inputs: frozenset = frozenset()
     outputs: Optional[str] = None
+    # The object that the caller added for the kernel, on each module that the rule covers.
+    added: Dict[str, Any] = field(default_factory=dict)
 
     def nested(self, rule: Any, where: str) -> "_Rule":
-        changes: Dict[str, Any] = {"where": where, "kernel": rule.kernel}
+        changes: Dict[str, Any] = {"where": where, "kernel": rule.kernel, "added": {}}
         if rule.modules is not None:
             changes["modules"] = tuple(rule.modules)
         for name in ("layers", "steps"):
@@ -54,7 +58,7 @@ class _Rule(NamedTuple):
             changes["inputs"] = frozenset(rule.inputs)
         if rule.outputs is not None:
             changes["outputs"] = rule.outputs
-        return self._replace(**changes)
+        return replace(self, **changes)
 
     def applies(self, step: Optional[int], inputs: frozenset, outputs: Optional[str]) -> bool:
         return (
@@ -70,13 +74,6 @@ class _Module(NamedTuple):
     short: str
     number: Optional[int]
     block_list: str
-
-
-class _Section:
-    def __init__(self, rules: List[_Rule]):
-        self.rules = rules
-        # For each module, a [rule, added object] pair for each rule that covers the module.
-        self.entries: Dict[str, List[list]] = {}
 
 
 class KernelOverrides:
@@ -96,10 +93,25 @@ class KernelOverrides:
             sections: Config sections by name, for example ``{"attention_config": config}``.
                 A section has an ``overrides`` list of rules.
         """
-        self._sections = {
-            name: _Section(self._flatten(section.overrides, _Rule("", None), "overrides"))
+        self._rules = {
+            name: self._flatten(section.overrides, _Rule("", None), "overrides")
             for name, section in sections.items()
         }
+        # Step 0, and each step at which a step range of a rule starts or has ended. The rules
+        # select the same kernels from one of these steps up to the next.
+        steps = [
+            bounds
+            for rules in self._rules.values()
+            for rule in rules
+            for bounds in rule.steps or ()
+        ]
+        ends = (high + 1 for _, high in steps if high is not None)
+        self._changes = sorted({0, *(low for low, _ in steps), *ends})
+        # Rows by the objects in them, so that rows with the same objects are one row.
+        self._rows: Dict[frozenset, Dict[str, Any]] = {}
+        # For each section and kind of request, the row of each step up to the last change, then
+        # the row of a call outside the steps. A later step uses the row of the last change.
+        self._tables: Dict[tuple, List[Dict[str, Any]]] = {}
 
     def _flatten(self, rules: Sequence[Any], above: _Rule, where: str) -> List[_Rule]:
         flat = []
@@ -109,6 +121,30 @@ class KernelOverrides:
                 flat.append(here)
             flat.extend(self._flatten(rule.overrides, here, f"{here.where}.overrides"))
         return flat
+
+    def _row(
+        self, section: str, step: Optional[int], inputs: frozenset, outputs: Optional[str]
+    ) -> Dict[str, Any]:
+        """Return the added object of each module on which a rule of ``section`` applies."""
+        row: Dict[str, Any] = {}
+        # The rules are in the order of the config, so the last rule that applies wins.
+        for rule in self._rules[section]:
+            if rule.applies(step, inputs, outputs):
+                row.update(rule.added)
+        return self._rows.setdefault(
+            frozenset((name, id(added)) for name, added in row.items()), row
+        )
+
+    def _table(
+        self, section: str, inputs: frozenset, outputs: Optional[str]
+    ) -> List[Dict[str, Any]]:
+        """Build the table of ``section`` for the requests with ``inputs`` and ``outputs``."""
+        table: List[Dict[str, Any]] = []
+        for start, end in itertools.pairwise((*self._changes, self._changes[-1] + 1)):
+            table += [self._row(section, start, inputs, outputs)] * (end - start)
+        table.append(self._row(section, None, inputs, outputs))
+        self._tables[section, inputs, outputs] = table
+        return table
 
     @staticmethod
     def _module(name: str) -> _Module:
@@ -147,11 +183,10 @@ class KernelOverrides:
             ValueError: A rule covers no module, or it has no ``modules`` and the modules are
                 in more than one list of blocks.
         """
-        state = self._sections[section]
         named = [self._module(name) for name in modules]
         block_lists = sorted({module.block_list for module in named})
-        state.entries = {module.name: [] for module in named}
-        for rule in state.rules:
+        kernels: Dict[str, Dict[Any, str]] = {module.name: {} for module in named}
+        for rule in self._rules[section]:
             where = f"{section}.{rule.where}"
             if rule.modules is None and len(block_lists) > 1:
                 raise ValueError(
@@ -180,13 +215,11 @@ class KernelOverrides:
                     "denoising steps. The rule does not apply to them."
                 )
                 covered = [module for module in covered if module.name not in without_steps]
+            rule.added = {module.name: _NOT_ADDED for module in covered}
             for module in covered:
-                state.entries[module.name].append([rule, _NOT_ADDED])
-        kernels: Dict[str, Dict[Any, str]] = {}
-        for name, entries in state.entries.items():
-            kernels[name] = {}
-            for rule, _ in entries:
-                kernels[name].setdefault(rule.kernel, f"{section}.{rule.where}")
+                kernels[module.name].setdefault(rule.kernel, where)
+        self._rows.clear()
+        self._tables.clear()
         return kernels
 
     def add(self, module: str, kernel: Any, added: Any, section: str) -> None:
@@ -201,15 +234,16 @@ class KernelOverrides:
         Raises:
             ValueError: No rule selects ``kernel`` on ``module``.
         """
-        entries = [
-            entry
-            for entry in self._sections[section].entries.get(module, ())
-            if entry[0].kernel == kernel
+        covering = [
+            rule for rule in self._rules[section] if module in rule.added and rule.kernel == kernel
         ]
-        if not entries:
+        if not covering:
             raise ValueError(f"No rule of {section}.overrides selects this kernel on {module}.")
-        for entry in entries:
-            entry[1] = added
+        for rule in covering:
+            rule.added[module] = added
+        # The tables hold the added objects.
+        self._rows.clear()
+        self._tables.clear()
 
     def get(
         self,
@@ -231,10 +265,10 @@ class KernelOverrides:
             inputs: Media types that the request has as references.
             outputs: Output of the request: ``image`` or ``video``.
         """
-        selected = default
-        for rule, added in self._sections[section].entries.get(module, ()):
-            if rule.applies(step, inputs, outputs):
-                selected = added
+        kind = (section, inputs, outputs)
+        table = self._tables.get(kind) or self._table(*kind)
+        row = table[-1 if step is None else min(step, self._changes[-1])]
+        selected = row.get(module, default)
         if selected is _NOT_ADDED:
             raise RuntimeError(
                 f"A rule of {section}.overrides selects a kernel on {module} that was not added."
@@ -250,33 +284,18 @@ class KernelOverrides:
         Args:
             outputs: Output of the warmup request: ``image`` or ``video``.
         """
-        rules = [rule for state in self._sections.values() for rule in state.rules]
-        # Each step range starts a new set at its first step and after its last step.
-        steps = {0}
-        for rule in rules:
-            for low, high in rule.steps or ():
-                steps.update({low} if high is None else {low, high + 1})
-        media = sorted({medium for rule in rules for medium in rule.inputs})
-        seen, facts = set(), []
-        for count in range(len(media) + 1):
-            for inputs in map(frozenset, itertools.combinations(media, count)):
-                for step in (None, *sorted(steps)):
-                    selected = tuple(
-                        max(
-                            (
-                                index
-                                for index, (rule, _) in enumerate(entries)
-                                if rule.applies(step, inputs, outputs)
-                            ),
-                            default=-1,
-                        )
-                        for state in self._sections.values()
-                        for entries in state.entries.values()
-                    )
-                    if selected not in seen:
-                        seen.add(selected)
-                        facts.append({"step": step, "inputs": inputs, "outputs": outputs})
-        return facts
+        media = sorted(
+            {medium for rules in self._rules.values() for rule in rules for medium in rule.inputs}
+        )
+        subsets = itertools.chain.from_iterable(
+            itertools.combinations(media, count) for count in range(len(media) + 1)
+        )
+        facts: Dict[tuple, Dict[str, Any]] = {}
+        for inputs, step in itertools.product(map(frozenset, subsets), (None, *self._changes)):
+            # Rows with the same objects are one row, so the rows identify the set of kernels.
+            rows = tuple(id(self._row(section, step, inputs, outputs)) for section in self._rules)
+            facts.setdefault(rows, {"step": step, "inputs": inputs, "outputs": outputs})
+        return list(facts.values())
 
 
 def register_cuda_graph_key(model: Any, runner: Any) -> None:

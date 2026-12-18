@@ -172,6 +172,25 @@ def test_no_rule_gives_the_default():
     assert overrides.get("transformer.other", SECTION, "default", step=12) == "default"
 
 
+def test_step_ranges_select_each_step_and_the_steps_after_the_last_range():
+    overrides = _overrides(
+        [{"steps": ["2-3"], "kernel": "cudnn"}, {"steps": ["6-"], "kernel": "sparse"}]
+    )
+    selected = {step: set(_get(overrides, step=step)) for step in (0, 2, 3, 4, 5, 6, 7, 1000)}
+    assert selected == {
+        0: {"default"},
+        2: {"cudnn"},
+        3: {"cudnn"},
+        4: {"default"},
+        5: {"default"},
+        6: {"sparse"},
+        7: {"sparse"},
+        1000: {"sparse"},
+    }
+    closed = _overrides([{"steps": ["2-3"], "kernel": "cudnn"}])
+    assert set(_get(closed, step=1000)) == {"default"}
+
+
 def test_last_rule_wins_and_nested_rule_inherits():
     overrides = _overrides(
         [
@@ -247,6 +266,9 @@ def test_add_and_get_refuse_a_kernel_without_a_rule_or_an_object():
         overrides.add("transformer.blocks.1.attn1", _kernel("cudnn"), "cudnn", SECTION)
     with pytest.raises(RuntimeError, match="was not added"):
         overrides.get("transformer.blocks.1.attn1", SECTION, "default")
+    # An object that the caller adds after a get call is the result of the next get call.
+    overrides.add("transformer.blocks.1.attn1", _kernel("sparse"), "sparse", SECTION)
+    assert overrides.get("transformer.blocks.1.attn1", SECTION, "default") == "sparse"
 
 
 def test_request_selects_rules_by_its_references_and_its_output():
@@ -280,3 +302,10 @@ def test_warmup_facts_give_each_set_of_kernels_of_a_request():
     assert [set(_get(overrides, **fact)) for fact in facts] == [{"default"}, {"sparse"}, {"cudnn"}]
     # The rule for images selects one kernel at each step of an image.
     assert len(overrides.warmup_facts("image")) == 1
+
+
+def test_warmup_facts_join_the_steps_with_the_same_kernels():
+    overrides = _overrides(
+        [{"steps": ["0-1"], "kernel": "sparse"}, {"steps": ["4-5"], "kernel": "sparse"}]
+    )
+    assert [fact["step"] for fact in overrides.warmup_facts("video")] == [None, 0]
