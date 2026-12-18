@@ -853,10 +853,25 @@ def generate_visual_gen_schema() -> dict:
     # Validation reads `algorithm` before choosing a branch of quant_attention_config: a mapping
     # that names it is the config of that algorithm, one without it a QuantAttentionConfig.
     # Require it on the other branches; the definitions keep their Python defaults.
-    quant_attention = schema["$defs"]["AttentionConfig"]["properties"]["quant_attention_config"]
-    for branch in quant_attention["anyOf"][0]["oneOf"]:
-        if branch["$ref"].rsplit("/", 1)[-1] != QuantAttentionConfig.__name__:
-            branch["required"] = ["algorithm"]
+    # The default kernel and each alias of attention_config have this field.
+    for kernel in ("AttentionConfig", "AttentionKernelConfig"):
+        quant_attention = schema["$defs"][kernel]["properties"]["quant_attention_config"]
+        for branch in quant_attention["anyOf"][0]["oneOf"]:
+            if branch["$ref"].rsplit("/", 1)[-1] != QuantAttentionConfig.__name__:
+                branch["required"] = ["algorithm"]
+    # `kernel` names the alias of the default kernel, in place of the three fields of a kernel.
+    kernel_fields = schema["$defs"]["AttentionKernelConfig"]["properties"]
+    schema["$defs"]["AttentionConfig"].setdefault("allOf", []).append(
+        {
+            "if": {"required": ["kernel"], "properties": {"kernel": {"type": "string"}}},
+            "then": {"not": {"anyOf": [{"required": [name]} for name in kernel_fields]}},
+        }
+    )
+    # A rule selects a kernel, or holds the rules that do.
+    schema["$defs"]["AttentionKernelRule"]["anyOf"] = [
+        {"required": ["kernel"], "properties": {"kernel": {"type": "string"}}},
+        {"required": ["overrides"], "properties": {"overrides": {"minItems": 1}}},
+    ]
     # ModelOpt dictionaries remain extensible, but their diffusion step selector
     # has the same constraint as the typed LinearQuantConfig branch.
     quant_config = schema["properties"]["quant_config"]
@@ -914,6 +929,7 @@ def generate_visual_gen_schema() -> dict:
             "then": {
                 "properties": {
                     "runtime_lora_config": {"type": "null"},
+                    "attention_config": {"properties": {"overrides": {"maxItems": 0}}},
                     "quant_config": {
                         "required": ["quant_algo"],
                         "properties": {"quant_algo": {"type": "string", "minLength": 1}},

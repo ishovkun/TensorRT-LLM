@@ -905,6 +905,96 @@ def test_visual_gen_deco_schema_matches_runtime(
             VisualGenArgs.model_validate(config)
 
 
+_KERNEL_ALIASES = {
+    "plain": {"backend": "FA4"},
+    "sparse": {
+        "backend": "CUTEDSL",
+        "sparse_attention_config": {"algorithm": "skip_softmax", "target_sparsity": 0.6},
+    },
+}
+
+
+@pytest.mark.parametrize(
+    ("attention_config", "valid"),
+    [
+        pytest.param({"kernel": "plain"}, True, id="default_kernel_by_alias"),
+        pytest.param(
+            {
+                "kernel": "plain",
+                "overrides": [
+                    {
+                        "modules": "gen_layers",
+                        "steps": ["10-"],
+                        "tokens": "20000-",
+                        "kernel": "sparse",
+                        "overrides": [{"layers": [1, 2, 22, "31-33"], "kernel": "plain"}],
+                    }
+                ],
+            },
+            True,
+            id="nested_rules",
+        ),
+        pytest.param(
+            {
+                "backend": "FA4",
+                "overrides": [
+                    {"modules": ["blocks.*.attn1"], "outputs": "image", "kernel": "sparse"},
+                    {"inputs": ["video", "audio"], "outputs": "video", "kernel": "plain"},
+                ],
+            },
+            True,
+            id="default_kernel_by_fields",
+        ),
+        pytest.param({"kernel": "plain", "backend": "FA4"}, False, id="kernel_beside_backend"),
+        pytest.param(
+            {"kernel": "plain", "sparse_attention_config": None}, False, id="kernel_beside_null"
+        ),
+        pytest.param({"overrides": [{"steps": [1]}]}, False, id="rule_without_kernel"),
+        pytest.param({"overrides": [{"kernel": "plain", "step": [1]}]}, False, id="unknown_field"),
+        pytest.param({"overrides": [{"kernel": "plain", "steps": [-1]}]}, False, id="negative"),
+        pytest.param({"overrides": [{"kernel": "plain", "steps": [True]}]}, False, id="boolean"),
+        pytest.param({"overrides": [{"kernel": "plain", "layers": ["3+"]}]}, False, id="bad_range"),
+        pytest.param({"overrides": [{"kernel": "plain", "tokens": [1]}]}, False, id="token_list"),
+        pytest.param(
+            {"overrides": [{"kernel": "plain", "inputs": "action"}]}, False, id="unknown_input"
+        ),
+        pytest.param(
+            {"overrides": [{"kernel": "plain", "outputs": ["image"]}]}, False, id="output_list"
+        ),
+        pytest.param({"overrides": [{"kernel": "plain", "inputs": "smell"}]}, False, id="media"),
+    ],
+)
+def test_visual_gen_attention_kernel_rules_schema_matches_runtime(
+    schemas: dict[str, dict], attention_config: dict, valid: bool
+) -> None:
+    from pydantic import ValidationError
+
+    from tensorrt_llm.visual_gen.args import VisualGenArgs
+
+    config = {"attention_config": {"aliases": _KERNEL_ALIASES, **attention_config}}
+    errors = list(Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+    if valid:
+        VisualGenArgs.model_validate(config)
+    else:
+        with pytest.raises(ValidationError):
+            VisualGenArgs.model_validate(config)
+
+
+def test_visual_gen_kernel_rules_reject_linear_ignore_steps(schemas: dict[str, dict]) -> None:
+    from pydantic import ValidationError
+
+    from tensorrt_llm.visual_gen.args import VisualGenArgs
+
+    config = {
+        "quant_config": {"quant_algo": "FP8", "ignore_steps": [0]},
+        "attention_config": {"aliases": _KERNEL_ALIASES, "overrides": [{"kernel": "plain"}]},
+    }
+    assert not Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).is_valid(config)
+    with pytest.raises(ValidationError):
+        VisualGenArgs.model_validate(config)
+
+
 @pytest.mark.parametrize(
     "steps,valid",
     [

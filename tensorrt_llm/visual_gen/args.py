@@ -24,7 +24,14 @@ from pathlib import Path
 from typing import Annotated, Any, Dict, List, Literal, Optional, Tuple, Union
 
 import yaml
-from pydantic import Discriminator, Tag, field_validator, model_serializer, model_validator
+from pydantic import (
+    BeforeValidator,
+    Discriminator,
+    Tag,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.llmapi.llm_args import Field
@@ -445,8 +452,8 @@ SparseAttentionConfig = Annotated[
 ]
 
 
-class AttentionConfig(StrictBaseModel):
-    """Configuration for Attention layers."""
+class AttentionKernelConfig(StrictBaseModel):
+    """An attention kernel: the backend and an optional quantized or sparse recipe."""
 
     backend: Literal["VANILLA", "TRTLLM", "CUDNN", "FLASHINFER", "CUTEDSL", "FA4"] = Field(
         "VANILLA",
@@ -473,7 +480,7 @@ class AttentionConfig(StrictBaseModel):
     )
 
     @model_validator(mode="after")
-    def _validate_quant_attention_config(self) -> "AttentionConfig":
+    def _validate_quant_attention_config(self) -> "AttentionKernelConfig":
         # SAGE supports different recipes for different architectures.
         SAGE_RECIPES = {
             90: {
@@ -659,7 +666,7 @@ class AttentionConfig(StrictBaseModel):
         return self
 
     @model_validator(mode="after")
-    def _validate_sparse_attention_config(self) -> "AttentionConfig":
+    def _validate_sparse_attention_config(self) -> "AttentionKernelConfig":
         if self.sparse_attention_config is None:
             return self
 
@@ -682,7 +689,7 @@ class AttentionConfig(StrictBaseModel):
         return self
 
     @model_validator(mode="after")
-    def _validate_quant_sparse_mutex(self) -> "AttentionConfig":
+    def _validate_quant_sparse_mutex(self) -> "AttentionKernelConfig":
         if self.quant_attention_config is None or self.sparse_attention_config is None:
             return self
 
@@ -712,6 +719,225 @@ class AttentionConfig(StrictBaseModel):
                 "SOL and quant_attention_config are mutually exclusive except on backend='TRTLLM'."
             )
         return self
+
+
+IntRange = Tuple[int, Optional[int]]
+# A number, or a dash range in a string: "31-33", or "10-" for 10 and above.
+IntRangeValue = Union[
+    Annotated[int, Field(ge=0, strict=True)],
+    Annotated[str, Field(pattern=r"^[0-9]+(-[0-9]*)?$")],
+]
+
+
+def parse_int_range(value: IntRangeValue) -> IntRange:
+    """Return the inclusive bounds of a number or of a dash range.
+
+    ``7`` gives ``(7, 7)``, ``"31-33"`` gives ``(31, 33)`` and ``"10-"`` gives ``(10, None)``,
+    a range without an upper bound.
+    """
+    first, dash, last = str(value).partition("-")
+    low = int(first)
+    high = int(last) if last else (None if dash else low)
+    if high is not None and high < low:
+        raise ValueError(f"the range {value!r} ends before it starts")
+    return low, high
+
+
+def _as_list(value: Any) -> Any:
+    return [value] if isinstance(value, str) else value
+
+
+# One entry, or a list of entries.
+NameList = Annotated[
+    List[str], BeforeValidator(_as_list, json_schema_input_type=Union[str, List[str]])
+]
+InputMediaType = Literal["image", "video", "audio"]
+InputMediaTypeList = Annotated[
+    List[InputMediaType],
+    BeforeValidator(_as_list, json_schema_input_type=Union[InputMediaType, List[InputMediaType]]),
+]
+
+
+class AttentionKernelRule(StrictBaseModel):
+    """A rule that selects the kernel of some attention layers.
+
+    A rule applies when all of its conditions hold. A nested rule also has the conditions of
+    the rules above it. The last rule that applies to a layer selects the kernel of that layer.
+    """
+
+    modules: Optional[NameList] = Field(
+        None,
+        status="prototype",
+        description=(
+            "PyTorch names of the modules that the rule covers, for example 'blocks' or "
+            "'blocks.*.attn1'. A name covers the module and each module under it. Uses the "
+            "same glob and re: patterns as Linear exclude_modules. A name is relative to a "
+            "transformer or starts with its component name. Without it, the rule covers each "
+            "attention layer, and these layers must be in one list of blocks."
+        ),
+    )
+    layers: Optional[List[IntRangeValue]] = Field(
+        None,
+        status="prototype",
+        description=(
+            "Layer numbers and dash ranges, for example [1, 2, '31-33']. The layer number is "
+            "the first number in the PyTorch name of the layer."
+        ),
+    )
+    steps: Optional[List[IntRangeValue]] = Field(
+        None,
+        status="prototype",
+        description="Denoising step numbers and dash ranges, for example ['10-']; 0 is the first step.",
+    )
+    tokens: Optional[IntRangeValue] = Field(
+        None,
+        status="prototype",
+        description=(
+            "Dash range of the token count of a transformer call, for example '20000-'. The "
+            "count is the number of tokens that the blocks of the transformer receive."
+        ),
+    )
+    inputs: Optional[InputMediaTypeList] = Field(
+        None,
+        status="prototype",
+        description="Media types that the request must have as references.",
+    )
+    outputs: Optional[Literal["image", "video"]] = Field(
+        None,
+        status="prototype",
+        description="Output of the request: 'image' for one frame, 'video' for more frames.",
+    )
+    kernel: Optional[str] = Field(
+        None,
+        status="prototype",
+        description="Alias of the kernel that the rule selects.",
+    )
+    overrides: List["AttentionKernelRule"] = Field(
+        default_factory=list,
+        status="prototype",
+        description="Nested rules. They apply after this rule.",
+    )
+
+    @field_validator("layers", "steps", "tokens")
+    @classmethod
+    def _validate_ranges(cls, value: Any) -> Any:
+        if value is not None:
+            for item in value if isinstance(value, list) else [value]:
+                parse_int_range(item)
+        return value
+
+    def conditions(self) -> List[str]:
+        """Return the names of the conditions that this rule sets."""
+        names = ("modules", "layers", "steps", "tokens", "inputs", "outputs")
+        return [name for name in names if getattr(self, name) is not None]
+
+
+class AttentionConfig(AttentionKernelConfig):
+    """Configuration for Attention layers.
+
+    ``backend``, ``quant_attention_config`` and ``sparse_attention_config`` give the default
+    kernel. ``kernel`` gives it as an alias instead. ``overrides`` selects other kernels by
+    layer, denoising step and request.
+    """
+
+    aliases: Dict[str, AttentionKernelConfig] = Field(
+        default_factory=dict,
+        status="prototype",
+        description="Kernels by name, for kernel and for the rules in overrides.",
+    )
+    kernel: Optional[str] = Field(
+        None,
+        status="prototype",
+        description=(
+            "Alias of the default kernel. Cannot be combined with backend, "
+            "quant_attention_config or sparse_attention_config."
+        ),
+    )
+    overrides: List[AttentionKernelRule] = Field(
+        default_factory=list,
+        status="prototype",
+        description=(
+            "Ordered rules that select the kernel of attention layers by module, layer, "
+            "denoising step and request. Cannot be combined with ignore, ignore_steps, "
+            "disabled_until_timestep or dense_layers."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _validate_kernel_rules(self) -> "AttentionConfig":
+        kernel_fields = set(AttentionKernelConfig.model_fields)
+        if self.kernel is not None:
+            stated = sorted(self.model_fields_set & kernel_fields)
+            if stated:
+                raise ValueError(
+                    f"kernel names the default kernel, so {', '.join(stated)} cannot be set "
+                    "beside it. Move them into the alias."
+                )
+            default = self._alias(self.kernel, "attention_config.kernel")
+            # Code that reads the default kernel reads these three fields. They stay out of
+            # model_fields_set, so the file still states the default kernel in one way.
+            for name in kernel_fields:
+                self.__dict__[name] = getattr(default, name)
+        if not self.overrides:
+            return self
+
+        def check(rules: List[AttentionKernelRule], above: List[str], where: str) -> None:
+            for index, rule in enumerate(rules):
+                here = f"{where}[{index}]"
+                if rule.kernel is None and not rule.overrides:
+                    raise ValueError(f"{here} has no kernel and no nested rules.")
+                repeated = [name for name in rule.conditions() if name in above]
+                if repeated:
+                    raise ValueError(
+                        f"{here} repeats {', '.join(repeated)} of a rule above it. A nested "
+                        "rule already has the conditions of the rules above it."
+                    )
+                if rule.kernel is not None:
+                    self._alias(rule.kernel, f"{here}.kernel")
+                check(rule.overrides, above + rule.conditions(), f"{here}.overrides")
+
+        check(self.overrides, [], "attention_config.overrides")
+        for name, kernel in [("attention_config", self), *self.aliases.items()]:
+            quant, sparse = kernel.quant_attention_config, kernel.sparse_attention_config
+            old = [
+                field
+                for config, fields in (
+                    (quant, ("ignore", "ignore_steps")),
+                    (sparse, ("disabled_until_timestep", "dense_layers")),
+                )
+                for field in fields
+                if getattr(config, field, None)
+            ]
+            if old:
+                raise ValueError(
+                    f"{name} sets {', '.join(old)}. With overrides, the rules select the "
+                    "layers and the steps of each kernel."
+                )
+            if getattr(sparse, "token_order", "native") != getattr(
+                self.sparse_attention_config, "token_order", "native"
+            ):
+                raise ValueError(
+                    f"The alias {name} has another token_order than the default kernel. A "
+                    "model has one token order."
+                )
+        return self
+
+    def _alias(self, name: str, where: str) -> AttentionKernelConfig:
+        if name not in self.aliases:
+            raise ValueError(
+                f"{where} names the alias {name!r}, which is not in attention_config.aliases "
+                f"({', '.join(sorted(self.aliases)) or 'empty'})."
+            )
+        return self.aliases[name]
+
+    @model_serializer(mode="wrap")
+    def _keep_default_kernel_as_stated(self, handler):
+        # With kernel, the alias holds the default kernel. A dump with both forms would not reload.
+        data = handler(self)
+        if self.kernel is not None and isinstance(data, dict):
+            for name in AttentionKernelConfig.model_fields:
+                data.pop(name, None)
+        return data
 
 
 class VAEConfig(StrictBaseModel):
@@ -1405,6 +1631,10 @@ class VisualGenArgs(StrictBaseModel):
             raise ValueError("ignore_steps cannot be combined with diffusion step caching")
         if linear_quant_ignore_steps and self.runtime_lora_config is not None:
             raise ValueError("Linear ignore_steps cannot be combined with runtime LoRA fusion")
+        if linear_quant_ignore_steps and self.attention_config.overrides:
+            raise ValueError(
+                "Linear ignore_steps cannot be combined with attention_config.overrides"
+            )
         return self
 
     @model_validator(mode="before")

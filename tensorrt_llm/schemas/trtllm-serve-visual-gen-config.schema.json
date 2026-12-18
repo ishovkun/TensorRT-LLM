@@ -3,7 +3,174 @@
   "$defs": {
     "AttentionConfig": {
       "additionalProperties": false,
-      "description": "Configuration for Attention layers.",
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kernel": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kernel"
+            ]
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "backend"
+                  ]
+                },
+                {
+                  "required": [
+                    "quant_attention_config"
+                  ]
+                },
+                {
+                  "required": [
+                    "sparse_attention_config"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "description": "Configuration for Attention layers.\n\n``backend``, ``quant_attention_config`` and ``sparse_attention_config`` give the default\nkernel. ``kernel`` gives it as an alias instead. ``overrides`` selects other kernels by\nlayer, denoising step and request.",
+      "properties": {
+        "aliases": {
+          "additionalProperties": {
+            "$ref": "#/$defs/AttentionKernelConfig"
+          },
+          "description": "Kernels by name, for kernel and for the rules in overrides.",
+          "status": "prototype",
+          "title": "Aliases",
+          "type": "object"
+        },
+        "backend": {
+          "default": "VANILLA",
+          "description": "Attention backend: VANILLA (PyTorch SDPA), TRTLLM, CUDNN, FLASHINFER, CUTEDSL, FA4",
+          "enum": [
+            "VANILLA",
+            "TRTLLM",
+            "CUDNN",
+            "FLASHINFER",
+            "CUTEDSL",
+            "FA4"
+          ],
+          "status": "prototype",
+          "title": "Backend",
+          "type": "string"
+        },
+        "kernel": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Alias of the default kernel. Cannot be combined with backend, quant_attention_config or sparse_attention_config.",
+          "status": "prototype",
+          "title": "Kernel"
+        },
+        "overrides": {
+          "description": "Ordered rules that select the kernel of attention layers by module, layer, denoising step and request. Cannot be combined with ignore, ignore_steps, disabled_until_timestep or dense_layers.",
+          "items": {
+            "$ref": "#/$defs/AttentionKernelRule"
+          },
+          "status": "prototype",
+          "title": "Overrides",
+          "type": "array"
+        },
+        "quant_attention_config": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/QuantAttentionConfig"
+                },
+                {
+                  "$ref": "#/$defs/SageQuantAttentionConfig",
+                  "required": [
+                    "algorithm"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/VCQuantAttentionConfig",
+                  "required": [
+                    "algorithm"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/DeCoQuantAttentionConfig",
+                  "required": [
+                    "algorithm"
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Quantized-attention recipe (TRTLLM / CUDNN / FLASHINFER / CUTEDSL backends). Set to a QuantAttentionConfig instance, or to the config of an algorithm selected by its algorithm field, to enable quantized attention; leave as None to disable.",
+          "status": "prototype",
+          "title": "Quant Attention Config"
+        },
+        "sparse_attention_config": {
+          "anyOf": [
+            {
+              "discriminator": {
+                "mapping": {
+                  "skip_softmax": "#/$defs/SkipSoftmaxAttentionConfig",
+                  "sol_attn": "#/$defs/SolAttentionConfig",
+                  "vsa": "#/$defs/VideoSparseAttentionConfig"
+                },
+                "propertyName": "algorithm"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/SkipSoftmaxAttentionConfig",
+                  "required": [
+                    "algorithm"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/VideoSparseAttentionConfig",
+                  "required": [
+                    "algorithm"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/SolAttentionConfig",
+                  "required": [
+                    "algorithm"
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Sparse attention recipe. Discriminated by algorithm: skip_softmax (TRTLLM / CUTEDSL backends), vsa (CUTEDSL / TRTLLM backends), or sol_attn (TRTLLM / CUTEDSL backends).",
+          "status": "prototype",
+          "title": "Sparse Attention Config"
+        }
+      },
+      "title": "AttentionConfig",
+      "type": "object"
+    },
+    "AttentionKernelConfig": {
+      "additionalProperties": false,
+      "description": "An attention kernel: the backend and an optional quantized or sparse recipe.",
       "properties": {
         "backend": {
           "default": "VANILLA",
@@ -98,7 +265,199 @@
           "title": "Sparse Attention Config"
         }
       },
-      "title": "AttentionConfig",
+      "title": "AttentionKernelConfig",
+      "type": "object"
+    },
+    "AttentionKernelRule": {
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "properties": {
+            "kernel": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kernel"
+          ]
+        },
+        {
+          "properties": {
+            "overrides": {
+              "minItems": 1
+            }
+          },
+          "required": [
+            "overrides"
+          ]
+        }
+      ],
+      "description": "A rule that selects the kernel of some attention layers.\n\nA rule applies when all of its conditions hold. A nested rule also has the conditions of\nthe rules above it. The last rule that applies to a layer selects the kernel of that layer.",
+      "properties": {
+        "inputs": {
+          "anyOf": [
+            {
+              "enum": [
+                "image",
+                "video",
+                "audio"
+              ],
+              "type": "string"
+            },
+            {
+              "items": {
+                "enum": [
+                  "image",
+                  "video",
+                  "audio"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Media types that the request must have as references.",
+          "status": "prototype",
+          "title": "Inputs"
+        },
+        "kernel": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Alias of the kernel that the rule selects.",
+          "status": "prototype",
+          "title": "Kernel"
+        },
+        "layers": {
+          "anyOf": [
+            {
+              "items": {
+                "anyOf": [
+                  {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "pattern": "^[0-9]+(-[0-9]*)?$",
+                    "type": "string"
+                  }
+                ]
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Layer numbers and dash ranges, for example [1, 2, '31-33']. The layer number is the first number in the PyTorch name of the layer.",
+          "status": "prototype",
+          "title": "Layers"
+        },
+        "modules": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "PyTorch names of the modules that the rule covers, for example 'blocks' or 'blocks.*.attn1'. A name covers the module and each module under it. Uses the same glob and re: patterns as Linear exclude_modules. A name is relative to a transformer or starts with its component name. Without it, the rule covers each attention layer, and these layers must be in one list of blocks.",
+          "status": "prototype",
+          "title": "Modules"
+        },
+        "outputs": {
+          "anyOf": [
+            {
+              "enum": [
+                "image",
+                "video"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Output of the request: 'image' for one frame, 'video' for more frames.",
+          "status": "prototype",
+          "title": "Outputs"
+        },
+        "overrides": {
+          "description": "Nested rules. They apply after this rule.",
+          "items": {
+            "$ref": "#/$defs/AttentionKernelRule"
+          },
+          "status": "prototype",
+          "title": "Overrides",
+          "type": "array"
+        },
+        "steps": {
+          "anyOf": [
+            {
+              "items": {
+                "anyOf": [
+                  {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "pattern": "^[0-9]+(-[0-9]*)?$",
+                    "type": "string"
+                  }
+                ]
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Denoising step numbers and dash ranges, for example ['10-']; 0 is the first step.",
+          "status": "prototype",
+          "title": "Steps"
+        },
+        "tokens": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "pattern": "^[0-9]+(-[0-9]*)?$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Dash range of the token count of a transformer call, for example '20000-'. The count is the number of tokens that the blocks of the transformer receive.",
+          "status": "prototype",
+          "title": "Tokens"
+        }
+      },
+      "title": "AttentionKernelRule",
       "type": "object"
     },
     "BatchingConfig": {
@@ -1669,6 +2028,13 @@
       },
       "then": {
         "properties": {
+          "attention_config": {
+            "properties": {
+              "overrides": {
+                "maxItems": 0
+              }
+            }
+          },
           "quant_config": {
             "allOf": [
               {
