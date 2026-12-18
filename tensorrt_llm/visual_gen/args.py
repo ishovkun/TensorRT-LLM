@@ -479,6 +479,16 @@ class AttentionKernelConfig(StrictBaseModel):
         ),
     )
 
+    def _kernel_text(self) -> str:
+        return self.model_dump_json(include=set(AttentionKernelConfig.model_fields))
+
+    def __eq__(self, other: object) -> bool:
+        """Two kernels are equal when their fields have the same content."""
+        return type(other) is type(self) and self._kernel_text() == other._kernel_text()
+
+    def __hash__(self) -> int:
+        return hash(self._kernel_text())
+
     @model_validator(mode="after")
     def _validate_quant_attention_config(self) -> "AttentionKernelConfig":
         # SAGE supports different recipes for different architectures.
@@ -789,14 +799,6 @@ class AttentionKernelRule(StrictBaseModel):
         status="prototype",
         description="Denoising step numbers and dash ranges, for example ['10-']; 0 is the first step.",
     )
-    tokens: Optional[IntRangeValue] = Field(
-        None,
-        status="prototype",
-        description=(
-            "Dash range of the token count of a transformer call, for example '20000-'. The "
-            "count is the number of tokens that the blocks of the transformer receive."
-        ),
-    )
     inputs: Optional[InputMediaTypeList] = Field(
         None,
         status="prototype",
@@ -807,10 +809,13 @@ class AttentionKernelRule(StrictBaseModel):
         status="prototype",
         description="Output of the request: 'image' for one frame, 'video' for more frames.",
     )
-    kernel: Optional[str] = Field(
+    kernel: Optional[Union[str, AttentionKernelConfig]] = Field(
         None,
         status="prototype",
-        description="Alias of the kernel that the rule selects.",
+        description=(
+            "The kernel that the rule selects: an alias of attention_config.aliases, or the "
+            "kernel itself. attention_config replaces an alias by its kernel."
+        ),
     )
     overrides: List["AttentionKernelRule"] = Field(
         default_factory=list,
@@ -818,17 +823,16 @@ class AttentionKernelRule(StrictBaseModel):
         description="Nested rules. They apply after this rule.",
     )
 
-    @field_validator("layers", "steps", "tokens")
+    @field_validator("layers", "steps")
     @classmethod
     def _validate_ranges(cls, value: Any) -> Any:
-        if value is not None:
-            for item in value if isinstance(value, list) else [value]:
-                parse_int_range(item)
+        for item in value or ():
+            parse_int_range(item)
         return value
 
     def conditions(self) -> List[str]:
         """Return the names of the conditions that this rule sets."""
-        names = ("modules", "layers", "steps", "tokens", "inputs", "outputs")
+        names = ("modules", "layers", "steps", "inputs", "outputs")
         return [name for name in names if getattr(self, name) is not None]
 
 
@@ -837,7 +841,8 @@ class AttentionConfig(AttentionKernelConfig):
 
     ``backend``, ``quant_attention_config`` and ``sparse_attention_config`` give the default
     kernel. ``kernel`` gives it as an alias instead. ``overrides`` selects other kernels by
-    layer, denoising step and request.
+    layer, denoising step and request. The config replaces each alias by its kernel when it
+    is built, so ``kernel`` is None after that and each rule holds its kernel.
     """
 
     aliases: Dict[str, AttentionKernelConfig] = Field(
@@ -863,23 +868,64 @@ class AttentionConfig(AttentionKernelConfig):
         ),
     )
 
-    @model_validator(mode="after")
-    def _validate_kernel_rules(self) -> "AttentionConfig":
-        kernel_fields = set(AttentionKernelConfig.model_fields)
-        if self.kernel is not None:
-            stated = sorted(self.model_fields_set & kernel_fields)
+    # The config can change after its construction, so it has no hash.
+    __eq__ = StrictBaseModel.__eq__
+    __hash__ = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _expand_aliases(cls, data: Any) -> Any:
+        """Replace each alias by its kernel. The validated config holds no alias name."""
+        if not isinstance(data, dict):
+            return data
+        aliases = data.get("aliases") or {}
+        kernel_fields = AttentionKernelConfig.model_fields
+
+        def kernel_of(name: str, where: str) -> Any:
+            if name not in aliases:
+                raise ValueError(
+                    f"{where} names the alias {name!r}, which is not in attention_config.aliases "
+                    f"({', '.join(sorted(aliases)) or 'empty'})."
+                )
+            return aliases[name]
+
+        def expand(rules: Any, where: str) -> Any:
+            if not isinstance(rules, (list, tuple)):
+                return rules
+            expanded = []
+            for index, rule in enumerate(rules):
+                here = f"{where}[{index}]"
+                if isinstance(rule, AttentionKernelRule):
+                    rule = {name: getattr(rule, name) for name in rule.model_fields_set}
+                if isinstance(rule, dict):
+                    rule = dict(rule)
+                    if isinstance(rule.get("kernel"), str):
+                        rule["kernel"] = kernel_of(rule["kernel"], f"{here}.kernel")
+                    if rule.get("overrides"):
+                        rule["overrides"] = expand(rule["overrides"], f"{here}.overrides")
+                expanded.append(rule)
+            return expanded
+
+        data = dict(data)
+        if data.get("kernel") is not None:
+            stated = sorted(set(data) & set(kernel_fields))
             if stated:
                 raise ValueError(
                     f"kernel names the default kernel, so {', '.join(stated)} cannot be set "
                     "beside it. Move them into the alias."
                 )
-            default = self._alias(self.kernel, "attention_config.kernel")
-            # Code that reads the default kernel reads these three fields. They stay out of
-            # model_fields_set, so the file still states the default kernel in one way.
-            for name in kernel_fields:
-                self.__dict__[name] = getattr(default, name)
-        if not self.overrides:
-            return self
+            kernel = kernel_of(data.pop("kernel"), "attention_config.kernel")
+            if isinstance(kernel, dict):
+                data.update({name: kernel[name] for name in kernel_fields if name in kernel})
+            else:
+                data.update({name: getattr(kernel, name) for name in kernel_fields})
+        if data.get("overrides"):
+            data["overrides"] = expand(data["overrides"], "attention_config.overrides")
+        return data
+
+    @model_validator(mode="after")
+    def _validate_kernel_rules(self) -> "AttentionConfig":
+        kernels: List[Tuple[str, AttentionKernelConfig]] = [("attention_config", self)]
 
         def check(rules: List[AttentionKernelRule], above: List[str], where: str) -> None:
             for index, rule in enumerate(rules):
@@ -893,11 +939,13 @@ class AttentionConfig(AttentionKernelConfig):
                         "rule already has the conditions of the rules above it."
                     )
                 if rule.kernel is not None:
-                    self._alias(rule.kernel, f"{here}.kernel")
+                    kernels.append((f"{here}.kernel", rule.kernel))
                 check(rule.overrides, above + rule.conditions(), f"{here}.overrides")
 
         check(self.overrides, [], "attention_config.overrides")
-        for name, kernel in [("attention_config", self), *self.aliases.items()]:
+        if not self.overrides:
+            return self
+        for name, kernel in kernels:
             quant, sparse = kernel.quant_attention_config, kernel.sparse_attention_config
             old = [
                 field
@@ -917,27 +965,10 @@ class AttentionConfig(AttentionKernelConfig):
                 self.sparse_attention_config, "token_order", "native"
             ):
                 raise ValueError(
-                    f"The alias {name} has another token_order than the default kernel. A "
-                    "model has one token order."
+                    f"{name} has another token_order than the default kernel. A model has one "
+                    "token order."
                 )
         return self
-
-    def _alias(self, name: str, where: str) -> AttentionKernelConfig:
-        if name not in self.aliases:
-            raise ValueError(
-                f"{where} names the alias {name!r}, which is not in attention_config.aliases "
-                f"({', '.join(sorted(self.aliases)) or 'empty'})."
-            )
-        return self.aliases[name]
-
-    @model_serializer(mode="wrap")
-    def _keep_default_kernel_as_stated(self, handler):
-        # With kernel, the alias holds the default kernel. A dump with both forms would not reload.
-        data = handler(self)
-        if self.kernel is not None and isinstance(data, dict):
-            for name in AttentionKernelConfig.model_fields:
-                data.pop(name, None)
-        return data
 
 
 class VAEConfig(StrictBaseModel):

@@ -38,7 +38,7 @@
           }
         }
       ],
-      "description": "Configuration for Attention layers.\n\n``backend``, ``quant_attention_config`` and ``sparse_attention_config`` give the default\nkernel. ``kernel`` gives it as an alias instead. ``overrides`` selects other kernels by\nlayer, denoising step and request.",
+      "description": "Configuration for Attention layers.\n\n``backend``, ``quant_attention_config`` and ``sparse_attention_config`` give the default\nkernel. ``kernel`` gives it as an alias instead. ``overrides`` selects other kernels by\nlayer, denoising step and request. The config replaces each alias by its kernel when it\nis built, so ``kernel`` is None after that and each rule holds its kernel.",
       "properties": {
         "aliases": {
           "additionalProperties": {
@@ -274,7 +274,9 @@
         {
           "properties": {
             "kernel": {
-              "type": "string"
+              "not": {
+                "type": "null"
+              }
             }
           },
           "required": [
@@ -330,11 +332,14 @@
               "type": "string"
             },
             {
+              "$ref": "#/$defs/AttentionKernelConfig"
+            },
+            {
               "type": "null"
             }
           ],
           "default": null,
-          "description": "Alias of the kernel that the rule selects.",
+          "description": "The kernel that the rule selects: an alias of attention_config.aliases, or the kernel itself. attention_config replaces an alias by its kernel.",
           "status": "prototype",
           "title": "Kernel"
         },
@@ -436,25 +441,6 @@
           "description": "Denoising step numbers and dash ranges, for example ['10-']; 0 is the first step.",
           "status": "prototype",
           "title": "Steps"
-        },
-        "tokens": {
-          "anyOf": [
-            {
-              "minimum": 0,
-              "type": "integer"
-            },
-            {
-              "pattern": "^[0-9]+(-[0-9]*)?$",
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Dash range of the token count of a transformer call, for example '20000-'. The count is the number of tokens that the blocks of the transformer receive.",
-          "status": "prototype",
-          "title": "Tokens"
         }
       },
       "title": "AttentionKernelRule",

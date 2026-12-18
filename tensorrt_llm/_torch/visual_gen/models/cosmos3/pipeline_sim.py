@@ -1547,8 +1547,10 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 else enumerate(steps.timesteps)
             )
             for i, timestep in step_iter:
+                self._select_kernels(step=i)
                 out = tf.forward_causal(x, timestep, **chunk)
                 x = steps.step(i, out.video, x, generator)
+            self._select_kernels(step=None)
         if commit:
             tf.forward_causal(x, None, clean_pass=True, **chunk)
             kv_cache.commit()

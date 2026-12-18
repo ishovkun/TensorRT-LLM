@@ -14,6 +14,8 @@
 # limitations under the License.
 """The rules of ``attention_config.overrides`` on small random transformers of each family."""
 
+from types import SimpleNamespace
+
 import pytest
 import test_cosmos3_sim_transformer as sim_tests
 import test_cosmos3_transformer as cosmos3_tests
@@ -27,7 +29,6 @@ from tensorrt_llm._torch.visual_gen.attention.backends.sparse.vsa import (
     VSAMetadataBuilder,
     set_vsa_forward_context,
 )
-from tensorrt_llm._torch.visual_gen.attention.kernel_rules import AttentionKernelRules
 from tensorrt_llm._torch.visual_gen.config import create_attention_metadata_state
 from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunner, CUDAGraphRunnerConfig
 from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import Cosmos3VFMTransformer
@@ -38,7 +39,8 @@ from tensorrt_llm._torch.visual_gen.models.hunyuan_video1_5.transformer_hunyuan_
 from tensorrt_llm._torch.visual_gen.models.ltx2.ltx2_core.modality import Modality
 from tensorrt_llm._torch.visual_gen.models.ltx2.transformer_ltx2 import LTXModel, LTXModelType
 from tensorrt_llm._torch.visual_gen.models.wan.transformer_wan import WanTransformer3DModel
-from tensorrt_llm.visual_gen.args import AttentionConfig
+from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
+from tensorrt_llm.visual_gen.args import AttentionConfig, AttentionKernelConfig
 
 DEVICE = "cuda"
 QUANT = {"backend": "CUDNN", "quant_attention_config": {"qk_dtype": "fp8", "v_dtype": "fp8"}}
@@ -60,6 +62,23 @@ def _release_gpu_memory():
 
 def _attention(**fields) -> AttentionConfig:
     return AttentionConfig(aliases=ALIASES, **fields)
+
+
+class _Parent:
+    """The kernel rules of the parent pipeline, on transformers without a pipeline."""
+
+    kernel_overrides = None
+    _kernel_facts = BasePipeline._kernel_facts
+    _warmup_kernel_facts = None
+    _init_kernel_overrides = BasePipeline._init_kernel_overrides
+    _select_kernels = BasePipeline._select_kernels
+
+    def __init__(self, **transformers):
+        self.transformer_components = list(transformers)
+        attention = next(iter(transformers.values())).model_config.attention
+        self.pipeline_config = SimpleNamespace(attention=attention)
+        vars(self).update(transformers)
+        self._init_kernel_overrides()
 
 
 def _layers(model) -> dict:
@@ -103,42 +122,18 @@ def _check_rule_against_kernels_bound_by_hand(
 ) -> None:
     """A model with ``rule`` is the model whose ``selected`` layers got the kernel by hand."""
     model = build(_attention(backend=default, overrides=[rule]))
-    AttentionKernelRules({"transformer": model})
+    _Parent(transformer=model)
     by_hand = build(_attention(backend=default))
     plain = _kernels(by_hand)
     for name in selected:
         layer = _layers(by_hand)[name]
-        layer.bind_kernel(layer.build_kernel(AttentionConfig(**ALIASES[rule["kernel"]])))
+        layer.bind_kernel(layer.build_kernel(AttentionKernelConfig(**ALIASES[rule["kernel"]])))
     assert _kernels(model) == _kernels(by_hand)
     assert {name for name, kernel in _kernels(model).items() if kernel != plain[name]} == selected
     output = forward(model)
     assert torch.isfinite(output.float()).all()
     assert torch.equal(output, forward(by_hand))
     assert not torch.equal(output, forward(build(_attention(backend=default))))
-
-
-def _check_token_count_is_the_sequence_of(
-    build, forward, layer: str, modules: str, default: str = "CUDNN", kernel: str = "quant"
-) -> None:
-    """A rule on tokens reads the sequence length that ``layer`` receives."""
-    seen = []
-    model = build(_attention(backend=default))
-    _layers(model)[layer].register_forward_pre_hook(
-        lambda module, args, kwargs: seen.append((args or [kwargs["hidden_states"]])[0].shape[1]),
-        with_kwargs=True,
-    )
-    forward(model)
-    for bound, applies in ((seen[0], True), (seen[0] + 1, False)):
-        rule = {"modules": modules, "tokens": f"{bound}-", "kernel": kernel}
-        model = build(_attention(backend=default, overrides=[rule]))
-        AttentionKernelRules({"transformer": model})
-        plain = _kernels(model)[layer]
-        changed = []
-        for _ in range(2):
-            forward(model)
-            changed.append(_kernels(model)[layer] != plain)
-        # The first call measures the tokens. The rule applies from the second call.
-        assert changed == [False, applies], f"tokens {seen[0]}, rule from {bound}"
 
 
 # ---- Wan ----------------------------------------------------------------------------------
@@ -174,16 +169,16 @@ def test_wan_rule_selects_layers_by_name_number_and_step():
     rule = {"modules": "blocks.*.attn1", "layers": ["1-"], "steps": ["1-"], "kernel": "quant"}
     model = _wan(_attention(backend="CUDNN", overrides=[rule]))
     assert sorted(_layers(model)) == [f"blocks.{n}.attn{k}" for n in range(3) for k in (1, 2)]
-    rules = AttentionKernelRules({"transformer": model})
+    rules = _Parent(transformer=model)
 
     plain = _wan(_attention(backend="CUDNN"))
     by_hand = _wan(_attention(backend="CUDNN"))
     for block in by_hand.blocks[1:]:
-        block.attn1.bind_kernel(block.attn1.build_kernel(AttentionConfig(**QUANT)))
+        block.attn1.bind_kernel(block.attn1.build_kernel(AttentionKernelConfig(**QUANT)))
 
-    rules.set_step((0, 2))
+    rules._select_kernels(step=0)
     assert torch.equal(_wan_forward(model), _wan_forward(plain))
-    rules.set_step((1, 2))
+    rules._select_kernels(step=1)
     quantized = [block.attn1._attn.quant_attention_config is not None for block in model.blocks]
     assert quantized == [False, True, True]
     assert all(block.attn2._attn.quant_attention_config is None for block in model.blocks)
@@ -192,20 +187,19 @@ def test_wan_rule_selects_layers_by_name_number_and_step():
 
 
 def test_wan_cross_attention_refuses_a_kernel_that_it_replaces():
-    with pytest.raises(ValueError, match=r"'trtllm' cannot run.*transformer.blocks.0.attn2"):
-        AttentionKernelRules(
-            {"transformer": _wan(_attention(backend="CUDNN", overrides=[{"kernel": "trtllm"}]), 1)}
-        )
+    message = r"runs the TRTLLM backend on \w+ \(1 layers: transformer.blocks.0.attn2\)"
+    with pytest.raises(ValueError, match=message):
+        _Parent(transformer=_wan(_attention(backend="CUDNN", overrides=[{"kernel": "trtllm"}]), 1))
     rule = {"modules": "blocks.*.attn1", "kernel": "trtllm"}
     model = _wan(_attention(backend="CUDNN", overrides=[rule]), 1)
-    AttentionKernelRules({"transformer": model})
+    _Parent(transformer=model)
     assert (_backends(model, "attn1"), _backends(model, "attn2")) == (["TRTLLM"], ["CUDNN"])
 
 
 def test_wan_rule_takes_layers_from_video_sparse_attention():
     rule = {"modules": "blocks.*.attn1", "layers": ["1-"], "kernel": "cudnn"}
     model = _wan(_attention(**VSA, overrides=[rule]))
-    AttentionKernelRules({"transformer": model})
+    _Parent(transformer=model)
     assert _backends(model, "attn1") == ["TRTLLM", "CUDNN", "CUDNN"]
     gated = []
     for number, block in enumerate(model.blocks):
@@ -223,13 +217,13 @@ def test_wan_rule_takes_layers_from_video_sparse_attention():
 
     # With each layer on the rule, the model is the model without Video Sparse Attention.
     dense = _wan(_attention(**VSA, overrides=[{"kernel": "cudnn"}]))
-    AttentionKernelRules({"transformer": dense})
+    _Parent(transformer=dense)
     plain = _wan(_attention(backend="CUDNN"))
     plain.load_state_dict(dense.state_dict(), strict=False)
     assert torch.equal(_wan_forward(dense), _wan_forward(plain))
 
 
-def test_wan_refuses_video_sparse_attention_in_an_alias():
+def test_wan_refuses_video_sparse_attention_in_a_rule():
     rule = {"modules": "blocks.*.attn1", "kernel": "vsa"}
     attention = AttentionConfig(backend="CUDNN", aliases={"vsa": VSA}, overrides=[rule])
     with pytest.raises(ValueError, match="only as the default kernel"):
@@ -242,23 +236,17 @@ def test_wan_with_two_transformers_needs_modules():
         return {"transformer": _wan(attention, 1), "transformer_2": _wan(attention, 1)}
 
     with pytest.raises(ValueError, match="transformer.blocks, transformer_2.blocks"):
-        AttentionKernelRules(models({"steps": [1], "kernel": "quant"}))
+        _Parent(**models({"steps": [1], "kernel": "quant"}))
     both = models({"modules": "blocks.*.attn1", "kernel": "quant"})
-    AttentionKernelRules(both)
+    _Parent(**both)
     one = models({"modules": "transformer_2.blocks.*.attn1", "kernel": "quant"})
-    AttentionKernelRules(one)
+    _Parent(**one)
     for transformers, expected in ((both, [True, True]), (one, [False, True])):
         quantized = [
             model.blocks[0].attn1._attn.quant_attention_config is not None
             for model in transformers.values()
         ]
         assert quantized == expected
-
-
-def test_wan_token_count_is_the_sequence_of_the_self_attention():
-    _check_token_count_is_the_sequence_of(
-        lambda attention: _wan(attention, 1), _wan_forward, "blocks.0.attn1", "blocks.*.attn1"
-    )
 
 
 # ---- Cosmos3 ------------------------------------------------------------------------------
@@ -302,32 +290,21 @@ def test_cosmos3_rule_selects_one_tower():
         "language_model.layers.0.self_attn",
         "language_model.layers.1.self_attn",
     ]
-    rules = AttentionKernelRules({"transformer": model})
+    rules = _Parent(transformer=model)
     by_hand = _cosmos3(_attention(backend="VANILLA"))
     outputs, references = [], []
     for step in range(2):
-        rules.set_step((step, 2))
+        rules._select_kernels(step=step)
         outputs.append(_cosmos3_forward(model))
         if step == 1:
             layer = by_hand.gen_layers[1].cross_attention
-            layer.bind_kernel(layer.build_kernel(AttentionConfig(backend="FA4")))
+            layer.bind_kernel(layer.build_kernel(AttentionKernelConfig(backend="FA4")))
         references.append(_cosmos3_forward(by_hand))
         # A rule on steps does not reach the tower that runs one time for a request.
         assert _backends(model, "self_attn") == ["VANILLA", "VANILLA"]
     assert _backends(model, "cross_attention") == ["VANILLA", "FA4"]
     for step in range(2):
         assert torch.equal(outputs[step], references[step]), f"step {step}"
-
-
-def test_cosmos3_token_count_is_the_sequence_of_the_generator():
-    _check_token_count_is_the_sequence_of(
-        _cosmos3,
-        _cosmos3_forward,
-        "gen_layers.0.cross_attention",
-        "gen_layers",
-        default="VANILLA",
-        kernel="fa4",
-    )
 
 
 @pytest.mark.parametrize(
@@ -339,9 +316,7 @@ def test_cosmos3_token_count_is_the_sequence_of_the_generator():
 )
 def test_cosmos3_refuses(rule, message):
     with pytest.raises(ValueError, match=message):
-        AttentionKernelRules(
-            {"transformer": _cosmos3(_attention(backend="VANILLA", overrides=[rule]))}
-        )
+        _Parent(transformer=_cosmos3(_attention(backend="VANILLA", overrides=[rule])))
 
 
 # ---- Cosmos3 Sim --------------------------------------------------------------------------
@@ -355,26 +330,33 @@ def _sim(monkeypatch, attention: AttentionConfig):
     monkeypatch.setattr(sim_tests, "_model_config", lambda backend: model_config)
     model = sim_tests.build_model("CUDNN")
     pipeline = sim_tests.make_sim_pipeline(model)
-    pipeline.attention_kernel_rules = AttentionKernelRules({"transformer": model})
+    pipeline.pipeline_config.attention = attention
+    pipeline._init_kernel_overrides()
     return model, pipeline
 
 
-def test_sim_rule_selects_the_kernel_of_each_pass(monkeypatch):
-    rule = {"modules": "gen_layers", "kernel": "cudnn"}
+def test_sim_rule_selects_the_kernel_of_each_step(monkeypatch):
+    rule = {"modules": "gen_layers", "steps": ["2-"], "kernel": "cudnn"}
     model, pipeline = _sim(monkeypatch, _attention(backend="TRTLLM", overrides=[rule]))
     calls = []
 
     def record(raw_timestep, clean_pass=False, **kwargs):
-        calls.append(_backends(model, "cross_attention")[0])
+        calls.append((clean_pass, _backends(model, "cross_attention")[0]))
 
     with sim_tests.hooked_forward_causal(model, record):
         out, _, _ = sim_tests.rollout(model, 9, seed=11, pipe=pipeline)
     assert torch.isfinite(out).all()
-    assert calls and set(calls) == {"CUDNN"}
-    # The graphs of the chunk forward have the kernel table in their key.
+    steps = len(sim_tests.SIM_BLOCK["fixed_step_sampler_config"]["t_list"])
+    denoise = [backend for clean_pass, backend in calls if not clean_pass]
+    chunks = len(denoise) // steps
+    assert chunks > 1
+    assert denoise == (["TRTLLM"] * 2 + ["CUDNN"] * (steps - 2)) * chunks
+    # The pass that writes the clean frames into the K/V cache runs outside the steps.
+    assert {backend for clean_pass, backend in calls if clean_pass} == {"TRTLLM"}
+    # The graphs of the chunk forward have the kernels of the layers in their key.
     runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
     runner.wrap(model._forward_causal_core)
-    assert "attention_kernel_case" in runner._extra_key_fns
+    assert "kernel_overrides" in runner._extra_key_fns
 
 
 def test_sim_refuses_a_kernel_without_the_kv_cache(monkeypatch):
@@ -466,7 +448,7 @@ def test_flux_refuses_static_e4m3_attention_by_a_rule():
     rule = {"modules": "single_transformer_blocks", "kernel": "static"}
     attention = AttentionConfig(backend="CUDNN", aliases={"static": static}, overrides=[rule])
     with pytest.raises(ValueError, match="static CUTEDSL E4M3 attention"):
-        AttentionKernelRules({"transformer": _flux(attention)})
+        _Parent(transformer=_flux(attention))
 
 
 def _ltx2(attention: AttentionConfig) -> LTXModel:

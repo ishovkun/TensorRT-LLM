@@ -211,17 +211,18 @@ class MiniMaxH3Attention(nn.Module):
         return _dense_attention_model_config(model_config)
 
     def build_kernel(self, attention_config: AttentionKernelConfig) -> object:
-        """Build the kernel of this layer for an alias of ``attention_config.aliases``.
+        """Build the kernel of this layer for the kernel of a rule.
 
-        The kernel rules of the pipeline call it one time for each kernel that a rule of
+        The pipeline calls it one time for each kernel that a rule of
         ``attention_config.overrides`` selects on this layer, before the weights load. To take
         kernel rules, return the adapter that ``create_h3_attention`` builds for
-        ``attention_config``, and make ``bind_kernel`` swap it into ``self.attn``.
+        ``attention_config``, make ``bind_kernel`` put it into ``self.attn``, and give the
+        adapter that the layer runs as ``kernel``.
         """
         raise NotImplementedError("MiniMax-H3 does not yet support attention_config.overrides.")
 
-    def bind_kernel(self, kernel: object) -> object:
-        """Make ``kernel`` the kernel of this layer and return the kernel that it replaces."""
+    def bind_kernel(self, kernel: object) -> None:
+        """Make ``kernel`` the kernel that the layer runs."""
         raise NotImplementedError("MiniMax-H3 does not yet support attention_config.overrides.")
 
     def get_qkv(self, x):

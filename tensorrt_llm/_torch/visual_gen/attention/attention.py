@@ -135,6 +135,8 @@ class Attention(nn.Module):
         self._kernel_parallel_args = (enable_sequence_parallel, async_ulysses)
         self._init_modules(config, eps)
         self._init_kernel(config)
+        # The kernel that the layer runs. Its state is in the attributes of the layer.
+        self._kernel: dict = {}
 
     # The attributes that hold the attention kernel of the layer.
     _KERNEL_STATE = (
@@ -350,11 +352,11 @@ class Attention(nn.Module):
         is_separate_qkv_cross_attention = (
             self.qkv_mode == QKVMode.SEPARATE_QKV and not self.separate_qkv_is_self_attention
         )
-        # The kernels of one alias share their plan caches, and read the step of the component.
+        # The layers share the plan caches of one kernel, and read the step of the component.
         metadata_state = None
         if by_rule:
             metadata_state = self._attention_metadata_state.setdefault(
-                ("kernel", id(config.attention)),
+                ("kernel", config.attention),
                 ChainMap(create_attention_metadata_state(), self._attention_metadata_state),
             )
         # Ulysses (head-sharding) is orthogonal to CP (sequence-sharding), so it
@@ -449,7 +451,7 @@ class Attention(nn.Module):
         Raises:
             ValueError: The layer cannot run the kernel with the backend that the config names.
         """
-        bound = self.bind_kernel({})
+        bound = {name: self.__dict__[name] for name in self._KERNEL_STATE}
         try:
             config = self._model_config.model_copy(update={"attention": attention_config})
             self._init_kernel(config, by_rule=True)
@@ -458,16 +460,24 @@ class Attention(nn.Module):
                     f"{type(self).__name__} runs the {attention_config.backend} backend on "
                     f"{self.attn_backend}"
                 )
-            return self.bind_kernel({})
+            return {name: self.__dict__[name] for name in self._KERNEL_STATE}
         finally:
-            self.bind_kernel(bound)
+            self.__dict__.update(bound)
+            self._fp8_output = self._fp8_to_out and self._kernel_gives_fp8_output()
 
-    def bind_kernel(self, kernel: dict) -> dict:
-        """Make ``kernel`` the kernel of this layer and return the kernel that it replaces."""
-        bound = {name: self.__dict__[name] for name in self._KERNEL_STATE}
+    @property
+    def kernel(self) -> dict:
+        """The kernel that the layer runs."""
+        return self._kernel
+
+    def bind_kernel(self, kernel: dict) -> None:
+        """Make ``kernel`` the kernel that the layer runs."""
+        if kernel is self._kernel:
+            return
+        self._kernel.update({name: self.__dict__[name] for name in self._KERNEL_STATE})
         self.__dict__.update(kernel)
+        self._kernel = kernel
         self._fp8_output = self._fp8_to_out and self._kernel_gives_fp8_output()
-        return bound
 
     def _kernel_gives_fp8_output(self) -> bool:
         return bool(

@@ -869,7 +869,7 @@ def generate_visual_gen_schema() -> dict:
     )
     # A rule selects a kernel, or holds the rules that do.
     schema["$defs"]["AttentionKernelRule"]["anyOf"] = [
-        {"required": ["kernel"], "properties": {"kernel": {"type": "string"}}},
+        {"required": ["kernel"], "properties": {"kernel": {"not": {"type": "null"}}}},
         {"required": ["overrides"], "properties": {"overrides": {"minItems": 1}}},
     ]
     # ModelOpt dictionaries remain extensible, but their diffusion step selector

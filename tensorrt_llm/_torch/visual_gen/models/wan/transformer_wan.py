@@ -954,14 +954,18 @@ class WanTransformer3DModel(BaseDiffusionModel):
         _sa_cfg = getattr(_attn_cfg, "sparse_attention_config", None) if _attn_cfg else None
         self._token_reorder = TokenReorder(resolve_token_order(_sa_cfg))
         # The gates of the blocks and the VSA inputs of each step follow the default kernel.
-        if any(
-            getattr(kernel.sparse_attention_config, "algorithm", None) == "vsa"
-            for kernel in getattr(_attn_cfg, "aliases", {}).values()
-        ):
-            raise ValueError(
-                "Wan runs Video Sparse Attention only as the default kernel of attention_config. "
-                "Make the VSA alias the default kernel and select the other kernels in overrides."
-            )
+        rules = list(getattr(_attn_cfg, "overrides", ()))
+        for rule in rules:
+            rules.extend(rule.overrides)
+            if (
+                getattr(getattr(rule.kernel, "sparse_attention_config", None), "algorithm", "")
+                == "vsa"
+            ):
+                raise ValueError(
+                    "Wan runs Video Sparse Attention only as the default kernel of "
+                    "attention_config. Make it the default kernel and select the other kernels "
+                    "in overrides."
+                )
 
         # LayerNorm weights in fp32 (matches internal float32 normalization; avoids bf16/fp32 mismatch).
         self.norm_out = LayerNorm(

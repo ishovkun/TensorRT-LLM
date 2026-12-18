@@ -12,28 +12,29 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The rules of ``attention_config.overrides``: the config and the selection of kernels."""
-
-from types import SimpleNamespace
+"""The rules of ``attention_config.overrides``: the config and the matching of the rules."""
 
 import pytest
-import torch
-import torch.nn as nn
 
-from tensorrt_llm._torch.visual_gen.attention.kernel_rules import AttentionKernelRules
-from tensorrt_llm.visual_gen.args import AttentionConfig, VisualGenArgs, parse_int_range
-from tensorrt_llm.visual_gen.params import VisualGenParams
+from tensorrt_llm._torch.visual_gen.kernel_overrides import KernelOverrides
+from tensorrt_llm.visual_gen.args import (
+    AttentionConfig,
+    AttentionKernelConfig,
+    AttentionKernelRule,
+    VisualGenArgs,
+    parse_int_range,
+)
 
 pytestmark = pytest.mark.cpu_only
 
-ALIASES = {
-    "plain": {"backend": "FA4"},
-    "cudnn": {"backend": "CUDNN"},
-    "sparse": {
-        "backend": "CUTEDSL",
-        "sparse_attention_config": {"algorithm": "skip_softmax", "target_sparsity": 0.5},
-    },
+SECTION = "attention_config"
+PLAIN = {"backend": "FA4"}
+CUDNN = {"backend": "CUDNN"}
+SPARSE = {
+    "backend": "CUTEDSL",
+    "sparse_attention_config": {"algorithm": "skip_softmax", "target_sparsity": 0.5},
 }
+ALIASES = {"plain": PLAIN, "cudnn": CUDNN, "sparse": SPARSE}
 
 
 def _config(overrides, **fields):
@@ -41,73 +42,37 @@ def _config(overrides, **fields):
     return AttentionConfig(aliases=ALIASES, overrides=overrides, **fields)
 
 
-class _Layer(nn.Module):
-    """An attention layer whose kernel is the backend name of its config."""
-
-    def __init__(self, runs=("FA4", "CUDNN", "CUTEDSL"), once=False):
-        super().__init__()
-        self.kernel = "default"
-        self.runs = runs
-        self.runs_once_per_request = once
-
-    def build_kernel(self, attention_config):
-        if attention_config.backend not in self.runs:
-            raise ValueError(f"no {attention_config.backend} here")
-        return attention_config.backend
-
-    def bind_kernel(self, kernel):
-        bound, self.kernel = self.kernel, kernel
-        return bound
+def _kernel(alias):
+    return AttentionKernelConfig(**ALIASES[alias])
 
 
-class _Block(nn.Module):
-    def __init__(self, **layers):
-        super().__init__()
-        for name, layer in layers.items():
-            setattr(self, name, layer)
-
-    def forward(self, hidden_states):
-        return hidden_states
+def _wan(layers=4, component="transformer"):
+    return [
+        f"{component}.blocks.{index}.{attn}"
+        for index in range(layers)
+        for attn in ("attn1", "attn2")
+    ]
 
 
-class _Model(nn.Module):
-    def __init__(self, attention, **block_lists):
-        super().__init__()
-        self.model_config = SimpleNamespace(attention=attention)
-        for name, blocks in block_lists.items():
-            setattr(self, name, nn.ModuleList(blocks))
-
-    def forward(self, **tokens):
-        """Give each block list a sequence of its number of tokens."""
-        for name, count in tokens.items():
-            for block in getattr(self, name):
-                block(torch.zeros(1, count, 4))
-
-    def kernels(self):
-        return {
-            name: module.kernel
-            for name, module in self.named_modules()
-            if isinstance(module, _Layer)
-        }
+def _overrides(rules, modules=None, **more):
+    """Return the rules object. The object that it has for a kernel is the alias of the kernel."""
+    overrides = KernelOverrides({SECTION: _config(rules)})
+    names = {_kernel(alias): alias for alias in ALIASES}
+    for module, kernels in overrides.kernels(modules or _wan(), SECTION, **more).items():
+        for kernel in kernels:
+            overrides.add(module, kernel, names[kernel], SECTION)
+    return overrides
 
 
-def _wan(attention, layers=4, attn2_runs=("FA4", "CUDNN", "CUTEDSL")):
-    return _Model(
-        attention,
-        blocks=[_Block(attn1=_Layer(), attn2=_Layer(runs=attn2_runs)) for _ in range(layers)],
-    )
+def _get(overrides, modules=None, **facts):
+    return [overrides.get(module, SECTION, "default", **facts) for module in modules or _wan()]
 
 
-def _rules(model, **more):
-    return AttentionKernelRules({"transformer": model, **more})
-
-
-# ---- The config ---------------------------------------------------------------------------
+# ---- The config ------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    "value, bounds",
-    [(7, (7, 7)), ("31-33", (31, 33)), ("10-", (10, None)), ("0", (0, 0))],
+    "value, bounds", [(7, (7, 7)), ("7", (7, 7)), ("31-33", (31, 33)), ("10-", (10, None))]
 )
 def test_parse_int_range(value, bounds):
     assert parse_int_range(value) == bounds
@@ -116,319 +81,202 @@ def test_parse_int_range(value, bounds):
 @pytest.mark.parametrize("value", [-1, "a", "3-1", "-5", 1.5, True, "1-2-3", " 1"])
 def test_rule_refuses_a_bad_range(value):
     with pytest.raises(ValueError):
-        AttentionConfig(aliases=ALIASES, overrides=[{"steps": [value], "kernel": "plain"}])
-
-
-def test_kernel_at_the_top_names_the_default_kernel():
-    config = AttentionConfig(aliases=ALIASES, kernel="sparse")
-    assert config.backend == "CUTEDSL"
-    assert config.sparse_attention_config.target_sparsity == 0.5
-    reloaded = AttentionConfig(**config.model_dump())
-    assert reloaded.backend == "CUTEDSL" and reloaded.kernel == "sparse"
+        AttentionKernelRule(steps=[value], kernel="plain")
 
 
 def test_config_without_new_fields_is_unchanged():
-    config = AttentionConfig(backend="FA4")
-    assert config.model_dump() == {
-        "backend": "FA4",
-        "quant_attention_config": None,
-        "sparse_attention_config": None,
-        "aliases": {},
-        "kernel": None,
-        "overrides": [],
-    }
+    config = AttentionConfig(backend="TRTLLM")
+    assert (config.kernel, config.aliases, config.overrides) == (None, {}, [])
+    assert AttentionConfig.model_validate(config.model_dump()).model_dump() == config.model_dump()
+
+
+def test_config_replaces_each_alias_by_its_kernel():
+    config = _config(
+        [{"steps": ["10-"], "kernel": "sparse", "overrides": [{"layers": [1], "kernel": "plain"}]}]
+    )
+    assert config.kernel is None
+    assert (config.backend, config.sparse_attention_config) == ("FA4", None)
+    rule = config.overrides[0]
+    assert rule.kernel == _kernel("sparse")
+    assert rule.overrides[0].kernel == _kernel("plain")
+    # The config loads again from its dump.
+    assert AttentionConfig.model_validate(config.model_dump()).model_dump() == config.model_dump()
+
+
+def test_rule_takes_a_kernel_in_place_of_an_alias():
+    for rule in ({"layers": [1], "kernel": CUDNN}, AttentionKernelRule(layers=[1], kernel="cudnn")):
+        config = AttentionConfig(backend="FA4", aliases=ALIASES, overrides=[rule])
+        assert config.overrides[0].kernel == _kernel("cudnn")
+
+
+def test_kernels_with_the_same_content_are_one_key():
+    first, second = _kernel("sparse"), _kernel("sparse")
+    assert first is not second and first == second and len({first, second}) == 1
+    assert first != _kernel("plain")
+    # The attention config can change after its construction, so it is not a key.
+    with pytest.raises(TypeError):
+        hash(_config([]))
 
 
 @pytest.mark.parametrize(
     "fields, message",
     [
-        ({"kernel": "plain", "backend": "FA4"}, "cannot be set beside it"),
-        ({"kernel": "missing"}, "not in attention_config.aliases"),
-        ({"overrides": [{"kernel": "missing"}]}, "not in attention_config.aliases"),
-        ({"overrides": [{"steps": [1]}]}, "no kernel and no nested rules"),
+        ({"kernel": "plain", "backend": "FA4"}, "backend cannot be set beside it"),
+        ({"kernel": "none"}, "attention_config.kernel names the alias 'none'"),
+        ({"overrides": [{"kernel": "none"}]}, r"overrides\[0\].kernel names the alias 'none'"),
+        ({"overrides": [{"layers": [1]}]}, "has no kernel and no nested rules"),
         (
-            {"overrides": [{"steps": [1], "overrides": [{"steps": [2], "kernel": "plain"}]}]},
-            "repeats steps",
+            {"overrides": [{"layers": [1], "overrides": [{"layers": [2], "kernel": "plain"}]}]},
+            "repeats layers of a rule above it",
         ),
-        ({"overrides": [{"tokens": "20000+", "kernel": "plain"}]}, "tokens"),
-        ({"overrides": [{"inputs": "smell", "kernel": "plain"}]}, "inputs"),
+        ({"overrides": [{"tokens": "10-", "kernel": "plain"}]}, "tokens"),
         ({"overrides": [{"inputs": "action", "kernel": "plain"}]}, "inputs"),
-        ({"overrides": [{"outputs": "audio", "kernel": "plain"}]}, "outputs"),
-        ({"overrides": [{"step": [1], "kernel": "plain"}]}, "step"),
-        (
-            {
-                "backend": "CUTEDSL",
-                "sparse_attention_config": {
-                    "algorithm": "skip_softmax",
-                    "target_sparsity": 0.5,
-                    "disabled_until_timestep": 0.5,
-                },
-                "overrides": [{"kernel": "plain"}],
-            },
-            "disabled_until_timestep",
-        ),
+        ({"overrides": [{"outputs": ["image"], "kernel": "plain"}]}, "outputs"),
         (
             {
                 "aliases": {
-                    "quant": {
-                        "backend": "CUDNN",
+                    **ALIASES,
+                    "steps": {
+                        "backend": "TRTLLM",
                         "quant_attention_config": {"ignore_steps": [0]},
-                    }
+                    },
                 },
-                "overrides": [{"kernel": "quant"}],
+                "overrides": [{"kernel": "steps"}],
             },
-            "ignore_steps",
+            "sets ignore_steps",
         ),
     ],
 )
 def test_config_refuses(fields, message):
-    fields = {"aliases": ALIASES, **fields}
+    fields.setdefault("aliases", ALIASES)
     with pytest.raises(ValueError, match=message):
         AttentionConfig(**fields)
 
 
 def test_overrides_refuse_linear_ignore_steps():
-    with pytest.raises(ValueError, match="attention_config.overrides"):
+    with pytest.raises(ValueError, match="Linear ignore_steps cannot be combined"):
         VisualGenArgs(
             quant_config={"quant_algo": "FP8", "ignore_steps": [0]},
             attention_config=_config([{"kernel": "cudnn"}]),
         )
 
 
-# ---- The selection of kernels --------------------------------------------------------------
+# ---- The matching ----------------------------------------------------------------------
+
+
+def test_no_rule_gives_the_default():
+    overrides = _overrides([{"steps": ["10-"], "kernel": "sparse"}])
+    assert set(_get(overrides, step=9)) == {"default"}
+    assert set(_get(overrides)) == {"default"}
+    # A module that the object does not know has no rule.
+    assert overrides.get("transformer.other", SECTION, "default", step=12) == "default"
 
 
 def test_last_rule_wins_and_nested_rule_inherits():
-    attention = _config(
+    overrides = _overrides(
         [
             {
-                "steps": ["2-"],
+                "modules": "blocks.*.attn1",
+                "steps": ["10-"],
                 "kernel": "sparse",
-                "overrides": [{"layers": [0, 3], "kernel": "plain"}],
-            }
+                # The kernel of the nested rule has the content of the default kernel.
+                "overrides": [{"layers": [1, "3-"], "kernel": "plain"}],
+            },
+            {"layers": [0], "steps": [12], "kernel": "cudnn"},
         ]
     )
-    model = _wan(attention)
-    rules = _rules(model)
-    assert set(model.kernels().values()) == {"default"}
-    rules.set_step((1, 4))
-    assert set(model.kernels().values()) == {"default"}
-    rules.set_step((2, 4))
-    kernels = model.kernels()
-    assert kernels["blocks.0.attn1"] == kernels["blocks.3.attn2"] == "default"
-    assert kernels["blocks.1.attn1"] == kernels["blocks.2.attn2"] == "CUTEDSL"
-    rules.set_step(None)
-    assert set(model.kernels().values()) == {"default"}
+    attn1 = [name for name in _wan() if name.endswith("attn1")]
+    assert _get(overrides, attn1, step=9) == ["default"] * 4
+    assert _get(overrides, attn1, step=10) == ["sparse", "plain", "sparse", "plain"]
+    assert _get(overrides, attn1, step=12) == ["cudnn", "plain", "sparse", "plain"]
+    attn2 = [name for name in _wan() if name.endswith("attn2")]
+    assert _get(overrides, attn2, step=12) == ["cudnn", "default", "default", "default"]
 
 
-def test_modules_select_by_pytorch_name():
-    attention = _config([{"modules": "blocks.*.attn1", "kernel": "cudnn"}])
-    model = _wan(attention)
-    _rules(model)
-    kernels = model.kernels()
-    assert all(kernel == "CUDNN" for name, kernel in kernels.items() if name.endswith("attn1"))
-    assert all(kernel == "default" for name, kernel in kernels.items() if name.endswith("attn2"))
+def test_kernels_lists_the_kernels_of_each_module():
+    rules = [{"layers": [1], "kernel": "sparse"}, {"layers": ["1-2"], "kernel": "sparse"}]
+    kernels = KernelOverrides({SECTION: _config(rules)}).kernels(_wan(), SECTION)
+    assert kernels["transformer.blocks.0.attn1"] == {}
+    assert kernels["transformer.blocks.1.attn1"] == {_kernel("sparse"): f"{SECTION}.overrides[0]"}
+    assert kernels["transformer.blocks.2.attn1"] == {_kernel("sparse"): f"{SECTION}.overrides[1]"}
 
 
-def test_rule_without_modules_needs_one_block_list():
-    def two_towers(overrides):
-        attention = _config(overrides)
-        return _Model(
-            attention,
-            gen_layers=[_Block(cross_attention=_Layer()) for _ in range(2)],
-            und_layers=[_Block(self_attn=_Layer(once=True)) for _ in range(2)],
-        )
-
-    for rule in ({"steps": [1], "kernel": "cudnn"}, {"layers": [0], "kernel": "cudnn"}):
-        with pytest.raises(ValueError, match="more than one list of blocks.*gen_layers"):
-            _rules(two_towers([rule]))
-    model = two_towers([{"modules": "*", "layers": [1], "kernel": "cudnn"}])
-    _rules(model)
-    assert model.kernels() == {
-        "gen_layers.0.cross_attention": "default",
-        "gen_layers.1.cross_attention": "CUDNN",
-        "und_layers.0.self_attn": "default",
-        "und_layers.1.self_attn": "CUDNN",
-    }
-
-
-def test_steps_do_not_apply_to_a_layer_that_runs_once_per_request():
-    attention = _config(
+def test_modules_match_the_name_with_and_without_its_component():
+    modules = _wan(2) + _wan(2, "transformer_2")
+    overrides = _overrides(
         [
-            {"modules": "und_layers", "kernel": "cudnn"},
-            {"modules": ["gen_layers", "und_layers"], "steps": [0], "kernel": "sparse"},
-        ]
+            {"modules": "blocks.*.attn1", "kernel": "cudnn"},
+            {"modules": "transformer_2.blocks.1", "kernel": "sparse"},
+        ],
+        modules,
     )
-    model = _Model(
-        attention,
-        gen_layers=[_Block(cross_attention=_Layer())],
-        und_layers=[_Block(self_attn=_Layer(once=True))],
-    )
-    rules = _rules(model)
-    rules.set_step((0, 4))
-    assert model.kernels() == {
-        "gen_layers.0.cross_attention": "CUTEDSL",
-        "und_layers.0.self_attn": "CUDNN",
-    }
+    assert _get(overrides, modules) == [*["cudnn", "default"] * 3, "sparse", "sparse"]
+
+
+def test_rule_without_modules_needs_one_list_of_blocks():
+    rules = [{"layers": [1], "kernel": "cudnn"}]
+    assert _get(_overrides(rules))[2:4] == ["cudnn", "cudnn"]
+    with pytest.raises(ValueError, match="more than one list of blocks: transformer.blocks, "):
+        _overrides(rules, _wan() + _wan(component="transformer_2"))
+
+
+def test_steps_do_not_apply_to_a_module_without_steps():
+    modules = ["transformer.und_layers.0.attn", "transformer.gen_layers.0.attn"]
+    rules = [{"modules": "*", "steps": ["2-"], "kernel": "cudnn"}]
+    overrides = _overrides(rules, modules, without_steps=modules[:1])
+    assert _get(overrides, modules, step=3) == ["default", "cudnn"]
+    assert not overrides.kernels(modules, SECTION, without_steps=modules[:1])[modules[0]]
 
 
 @pytest.mark.parametrize(
     "rule, message",
     [
-        ({"modules": "block", "kernel": "cudnn"}, "matches no attention layer"),
-        ({"layers": [9], "kernel": "cudnn"}, "layer number in 9-9"),
-        ({"kernel": "cudnn"}, "blocks.0.attn2.*blocks.1.attn2"),
+        ({"modules": "missing", "kernel": "cudnn"}, "modules entry 'missing' matches no module"),
+        ({"layers": [7], "kernel": "cudnn"}, "has a layer number in 7-7"),
     ],
 )
-def test_rules_refuse_at_construction(rule, message):
-    model = _wan(_config([rule]), layers=2, attn2_runs=("FA4",))
+def test_kernels_refuses_a_rule_that_covers_no_module(rule, message):
     with pytest.raises(ValueError, match=message):
-        _rules(model)
+        _overrides([rule])
 
 
-def test_rule_with_the_default_alias_is_checked_and_shares_the_default_kernel():
-    model = _wan(_config([{"kernel": "plain"}]), layers=1, attn2_runs=("CUDNN",))
-    with pytest.raises(ValueError, match="'plain' cannot run"):
-        _rules(model)
-    model = _wan(_config([{"kernel": "plain"}]), layers=1)
-    _rules(model)
-    assert set(model.kernels().values()) == {"default"}
+def test_add_and_get_refuse_a_kernel_without_a_rule_or_an_object():
+    overrides = KernelOverrides({SECTION: _config([{"layers": [1], "kernel": "sparse"}])})
+    overrides.kernels(_wan(), SECTION)
+    with pytest.raises(ValueError, match="No rule of attention_config.overrides selects"):
+        overrides.add("transformer.blocks.1.attn1", _kernel("cudnn"), "cudnn", SECTION)
+    with pytest.raises(RuntimeError, match="was not added"):
+        overrides.get("transformer.blocks.1.attn1", SECTION, "default")
 
 
-def test_request_selects_rules_by_its_references_and_frames():
-    attention = _config(
+def test_request_selects_rules_by_its_references_and_its_output():
+    overrides = _overrides(
         [
             {"outputs": "image", "kernel": "cudnn"},
-            {"inputs": "video", "outputs": "video", "kernel": "sparse"},
+            {"inputs": ["image", "video"], "kernel": "sparse"},
         ]
     )
-    model = _wan(attention, layers=1)
-    rules = _rules(model)
-    reference = [object()]
-    expected = [
-        (VisualGenParams(num_frames=81), "default"),
-        (VisualGenParams(num_frames=1), "CUDNN"),
-        (VisualGenParams(), "CUDNN"),
-        (SimpleNamespace(num_frames=81, video_reference=reference), "CUTEDSL"),
-        (SimpleNamespace(num_frames=81, image_reference=reference), "default"),
-        (SimpleNamespace(num_frames=1, video_reference=reference), "CUDNN"),
-        (None, "CUDNN"),
+    image = frozenset(["image"])
+    assert set(_get(overrides, outputs="video")) == {"default"}
+    assert set(_get(overrides, outputs="image", inputs=image)) == {"cudnn"}
+    assert set(_get(overrides, outputs="video", inputs=image | {"video", "audio"})) == {"sparse"}
+
+
+def test_warmup_facts_give_each_set_of_kernels_of_a_request():
+    overrides = _overrides(
+        [
+            {"steps": ["2-3"], "kernel": "sparse"},
+            {"inputs": "image", "steps": [3], "kernel": "cudnn"},
+            {"outputs": "image", "kernel": "cudnn"},
+        ]
+    )
+    facts = overrides.warmup_facts("video")
+    assert [(fact["step"], sorted(fact["inputs"])) for fact in facts] == [
+        (None, []),
+        (2, []),
+        (3, ["image"]),
     ]
-    for request, kernel in expected:
-        rules.begin_request(request)
-        assert set(model.kernels().values()) == {kernel}, request
-    fields = {"image_reference", "video_reference", "audio_reference", "num_frames"}
-    assert fields <= set(VisualGenParams.model_fields)
-
-
-def test_tokens_of_a_transformer_call_select_rules_from_the_next_call():
-    attention = _config([{"modules": "gen_layers", "tokens": "100-", "kernel": "sparse"}])
-    model = _Model(
-        attention,
-        gen_layers=[_Block(cross_attention=_Layer()) for _ in range(2)],
-        und_layers=[_Block(self_attn=_Layer(once=True))],
-    )
-    _rules(model)
-    seen = []
-    model.gen_layers[1].register_forward_pre_hook(
-        lambda *_: seen.append(model.kernels()["gen_layers.1.cross_attention"])
-    )
-    # The tokens are those of the blocks that run at each step. The first call with a
-    # number of tokens measures it.
-    for tokens in (100, 100, 99, 99, 100):
-        model(und_layers=500, gen_layers=tokens)
-    assert seen == ["default", "CUTEDSL", "default", "default", "CUTEDSL"]
-    assert not model.gen_layers[0]._forward_pre_hooks
-
-
-def test_rules_without_tokens_put_no_hook_on_the_transformer():
-    model = _wan(_config([{"steps": [1], "kernel": "cudnn"}]), layers=1)
-    _rules(model)
-    assert not model._forward_pre_hooks and not model._forward_hooks
-
-
-def test_cases_number_the_kernel_tables_of_each_transformer():
-    attention = _config(
-        [
-            {"modules": "transformer.blocks", "steps": ["2-"], "kernel": "sparse"},
-            {"modules": "*", "steps": [3], "kernel": "cudnn"},
-        ]
-    )
-    first, second = _wan(attention, layers=1), _wan(attention, layers=1)
-    rules = _rules(first, transformer_2=second)
-    seen = []
-    for step in (0, 1, 2, 3, 0):
-        rules.set_step((step, 4))
-        seen.append((rules.case(first), rules.case(second)))
-    assert seen == [(0, 0), (0, 0), (1, 0), (2, 1), (0, 0)]
-    assert second.kernels()["blocks.0.attn1"] == "default"
-
-
-def test_short_name_matches_in_each_transformer_and_long_name_in_one():
-    attention = _config(
-        [
-            {"modules": "blocks.*.attn2", "kernel": "cudnn"},
-            {"modules": "transformer_2.blocks.*.attn1", "kernel": "sparse"},
-        ]
-    )
-    first, second = _wan(attention, layers=1), _wan(attention, layers=1)
-    _rules(first, transformer_2=second)
-    assert first.kernels() == {"blocks.0.attn1": "default", "blocks.0.attn2": "CUDNN"}
-    assert second.kernels() == {"blocks.0.attn1": "CUTEDSL", "blocks.0.attn2": "CUDNN"}
-
-
-def test_warmup_runs_each_kernel_table_of_the_request():
-    attention = _config(
-        [
-            {"steps": ["2-5"], "tokens": "100-", "kernel": "sparse"},
-            {"steps": ["4-"], "kernel": "cudnn"},
-        ]
-    )
-    model = _wan(attention, layers=1)
-    rules = _rules(model)
-
-    def warmup(tokens):
-        tables = []
-        for _ in rules.warmup_cases(num_frames=81):
-            for step in range(2):
-                rules.set_step((step, 2))
-                model(blocks=tokens)
-                tables.append(model.kernels()["blocks.0.attn1"])
-        return tables
-
-    assert warmup(200) == ["default", "default", "CUTEDSL", "CUTEDSL", "CUDNN", "CUDNN"]
-    assert warmup(50) == ["default", "default", "CUDNN", "CUDNN"]
-    rules.set_step((2, 8))
-    assert model.kernels()["blocks.0.attn1"] == "default"
-
-
-def test_request_without_steps_or_calls_warns(monkeypatch):
-    from tensorrt_llm.logger import logger
-
-    attention = _config([{"steps": [1], "tokens": "100-", "kernel": "cudnn"}])
-    rules = _rules(_wan(attention, layers=1))
-    messages = []
-    monkeypatch.setattr(
-        logger, "warning_once", lambda message, *args, **kwargs: messages.append(message)
-    )
-    rules.begin_request()
-    assert not messages
-    rules.begin_request()
-    assert ["no denoising step" in messages[0], "no transformer call" in messages[1]] == [True] * 2
-
-
-def test_step_past_the_end_warns_once(caplog):
-    model = _wan(_config([{"steps": ["10-"], "kernel": "cudnn"}]), layers=1)
-    rules = _rules(model)
-    from tensorrt_llm.logger import logger
-
-    messages = []
-    original = logger.warning
-    logger.warning = lambda message, *args, **kwargs: messages.append(message)
-    try:
-        for _ in range(2):
-            rules.set_step((0, 4))
-        rules.set_step((0, 20))
-    finally:
-        logger.warning = original
-    assert len(messages) == 1 and "starts at step 10" in messages[0]
+    assert {fact["outputs"] for fact in facts} == {"video"}
+    assert [set(_get(overrides, **fact)) for fact in facts] == [{"default"}, {"sparse"}, {"cudnn"}]
+    # The rule for images selects one kernel at each step of an image.
+    assert len(overrides.warmup_facts("image")) == 1

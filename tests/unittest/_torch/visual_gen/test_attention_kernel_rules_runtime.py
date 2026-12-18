@@ -23,6 +23,7 @@ import torch
 import torch.nn as nn
 
 from tensorrt_llm._torch.visual_gen.attention.attention import Attention, QKVMode
+from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl import fmha
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig, DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunner, CUDAGraphRunnerConfig
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
@@ -178,7 +179,7 @@ def test_each_step_and_layer_runs_the_kernel_of_its_rule(mode):
     try:
         for run in range(3):
             if run == 1:
-                # Each kernel table has run one time. A later rebind must not compile again.
+                # Each set of kernels has run one time. A later rebind must not compile again.
                 torch._logging.set_logs(recompiles=True)
                 logging.getLogger("torch._dynamo.guards").addHandler(recompiles)
             outputs = _run(pipeline, call)
@@ -190,37 +191,6 @@ def test_each_step_and_layer_runs_the_kernel_of_its_rule(mode):
     finally:
         logging.getLogger("torch._dynamo.guards").removeHandler(recompiles)
         torch._logging.set_logs()
-        if runner is not None:
-            runner.clear()
-
-
-@pytest.mark.parametrize("mode", ["eager", "compiled", "cuda_graph"])
-def test_tokens_of_a_call_select_its_kernel_after_the_first_call_with_its_shapes(mode):
-    rule = {"tokens": f"{TOKENS}-", "kernel": "quant"}
-    pipeline = _pipeline({"backend": "CUDNN", "overrides": [rule]})
-    plain, quant = _pipeline({"backend": "CUDNN"}), _pipeline({"kernel": "quant"})
-    if mode == "compiled":
-        for each in (pipeline, plain, quant):
-            _compile_blocks(each)
-    runner = _graph_forward(pipeline) if mode == "cuda_graph" else None
-    generator = torch.Generator().manual_seed(1)
-    large, small = (
-        torch.randn(1, tokens, HIDDEN, generator=generator, dtype=torch.bfloat16).cuda()
-        for tokens in (TOKENS, TOKENS // 2)
-    )
-    try:
-        with torch.inference_mode():
-            for run in range(3):
-                for hidden_states, reference in ((large, quant), (small, plain)):
-                    # The first call with new input shapes measures its tokens.
-                    expected = (plain if run == 0 else reference).transformer(hidden_states)
-                    output = pipeline.transformer(hidden_states)
-                    assert torch.equal(output, expected), f"run {run}, {hidden_states.shape}"
-            assert not torch.equal(quant.transformer(large), plain.transformer(large))
-        if runner is not None:
-            # The plain kernels for each shape, and the quantized kernels for the large one.
-            assert len(runner.graphs) == 3
-    finally:
         if runner is not None:
             runner.clear()
 
@@ -241,9 +211,11 @@ def test_pipeline_gives_each_request_to_the_rules():
 
 def test_rule_is_refused_on_a_layer_that_replaces_its_backend():
     rule = {"kernel": "trtllm"}
-    with pytest.raises(
-        ValueError, match=r"'trtllm' cannot run.*2 layers: transformer.blocks.0.cross"
-    ):
+    message = (
+        r"attention_config.overrides\[0\]: Attention runs the TRTLLM backend on VANILLA "
+        r"\(2 layers: transformer.blocks.0.cross, transformer.blocks.1.cross\)"
+    )
+    with pytest.raises(ValueError, match=message):
         _pipeline({"backend": "CUDNN", "overrides": [rule]}, blocks=2, cross=True)
     pipeline = _pipeline(
         {"backend": "CUDNN", "overrides": [{"modules": "blocks.*.attention", **rule}]},
@@ -266,7 +238,28 @@ def test_rules_give_the_output_of_the_ignore_steps_switch():
         assert torch.equal(old[step], new[step]), f"step {step}"
 
 
-def test_warmup_runs_each_kernel_table():
+def test_rule_kernel_with_the_settings_of_the_default_kernel_shares_its_compiled_kernel():
+    rule = {"layers": [1], "steps": ["1-"], "kernel": {"backend": "CUTEDSL"}}
+    pipeline = _pipeline({"backend": "CUTEDSL", "overrides": [rule]}, blocks=2)
+    layer = pipeline.transformer.blocks[1].attention
+    default = layer.kernel
+    outputs, compiled = [], 0
+    with torch.inference_mode():
+        inputs = torch.randn(1, TOKENS, HIDDEN, dtype=torch.bfloat16).cuda()
+        for step in range(2):
+            pipeline._select_kernels(step=step)
+            outputs.append(pipeline.transformer(inputs).clone())
+            if step == 0:
+                assert layer.kernel is default
+                compiled = len(fmha._COMPILE_CACHE)
+    assert layer.kernel is not default and layer.attn_backend == "CUTEDSL"
+    assert compiled and len(fmha._COMPILE_CACHE) == compiled
+    assert torch.equal(outputs[0], outputs[1])
+    pipeline._select_kernels(step=None)
+    assert layer.kernel is default
+
+
+def test_warmup_runs_each_set_of_kernels():
     pipeline = _pipeline(RULES)
     pipeline.kernels_in_warmup = []
     pipeline._run_warmup_pass([(64, 64, 1)], 2)

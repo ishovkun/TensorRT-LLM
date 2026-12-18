@@ -25,7 +25,6 @@ from diffusers.models.transformers.transformer_minimax_h3 import (
     MiniMaxH3Transformer3DModel as HFMiniMaxH3Transformer3DModel,
 )
 
-from tensorrt_llm._torch.visual_gen.attention.kernel_rules import AttentionKernelRules
 from tensorrt_llm._torch.visual_gen.config import (
     DiffusionModelConfig,
     create_attention_metadata_state,
@@ -335,8 +334,7 @@ def test_attention_refuses_kernel_rules() -> None:
     config.attention = AttentionConfig(
         aliases={"plain": {"backend": "VANILLA"}}, overrides=[{"kernel": "plain"}]
     )
-    block = nn.Module()
-    block.attn = attention_module.MiniMaxH3Attention(
+    attention = attention_module.MiniMaxH3Attention(
         model_config=config,
         hidden_size=128,
         num_attention_heads=1,
@@ -345,11 +343,11 @@ def test_attention_refuses_kernel_rules() -> None:
         layer_idx=0,
         module_name="transformer_blocks.0.attn",
     )
-    model = nn.Module()
-    model.model_config = config
-    model.transformer_blocks = nn.ModuleList([block])
-    with pytest.raises(ValueError, match="MiniMax-H3 does not yet support attention_config"):
-        AttentionKernelRules({"transformer": model})
+    # The pipeline builds the kernel of each rule with these two methods.
+    with pytest.raises(NotImplementedError, match="MiniMax-H3 does not yet support attention"):
+        attention.build_kernel(config.attention.overrides[0].kernel)
+    with pytest.raises(NotImplementedError, match="MiniMax-H3 does not yet support attention"):
+        attention.bind_kernel({})
 
 
 def test_vsa_direct_construction_validates_quant_exclusions() -> None:

@@ -73,8 +73,8 @@ Subclasses can override `register_cuda_graph_extra_key_fns()` to add model-speci
 Linear `ignore_steps` uses a separate graph runner for each Transformer instance.
 Attention `ignore_steps` adds the attention quantization state to the graph key.
 [Attention kernel rules](../models/visual-generation.md#attention-kernel-rules) add the key part
-`attention_kernel_case` to the graph key. Its value is the number of the combination of kernels
-that the transformer runs, so each combination has its own graphs.
+`kernel_overrides` to the graph key. Its value identifies the kernels that the layers of the
+transformer run, so each combination of kernels has its own graphs.
 Warmup covers the configured combinations.
 
 Whole-forward capture is lazy:

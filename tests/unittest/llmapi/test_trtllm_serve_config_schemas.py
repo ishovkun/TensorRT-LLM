@@ -925,7 +925,6 @@ _KERNEL_ALIASES = {
                     {
                         "modules": "gen_layers",
                         "steps": ["10-"],
-                        "tokens": "20000-",
                         "kernel": "sparse",
                         "overrides": [{"layers": [1, 2, 22, "31-33"], "kernel": "plain"}],
                     }
@@ -954,7 +953,13 @@ _KERNEL_ALIASES = {
         pytest.param({"overrides": [{"kernel": "plain", "steps": [-1]}]}, False, id="negative"),
         pytest.param({"overrides": [{"kernel": "plain", "steps": [True]}]}, False, id="boolean"),
         pytest.param({"overrides": [{"kernel": "plain", "layers": ["3+"]}]}, False, id="bad_range"),
-        pytest.param({"overrides": [{"kernel": "plain", "tokens": [1]}]}, False, id="token_list"),
+        pytest.param({"overrides": [{"kernel": "plain", "tokens": "9-"}]}, False, id="tokens"),
+        pytest.param(
+            {"overrides": [{"layers": [1], "kernel": {"backend": "CUDNN"}}]}, True, id="kernel"
+        ),
+        pytest.param(
+            {"overrides": [{"layers": [1], "kernel": {"backend": "NONE"}}]}, False, id="backend"
+        ),
         pytest.param(
             {"overrides": [{"kernel": "plain", "inputs": "action"}]}, False, id="unknown_input"
         ),

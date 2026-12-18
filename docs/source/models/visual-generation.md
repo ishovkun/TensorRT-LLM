@@ -511,7 +511,7 @@ attention_config:
   overrides:
     - modules: gen_layers
       steps: ["10-"]
-      tokens: "20000-"
+      outputs: video
       kernel: fp8
       overrides:
         - layers: [1, 2, 22, "31-33"]
@@ -519,11 +519,11 @@ attention_config:
 ```
 
 This Cosmos3 example runs the `fp8` kernel in the generator layers from step 10, for requests
-with 20000 tokens or more. Layers 1, 2, 22 and 31 to 33 keep the `dense` kernel.
+of more than one frame. Layers 1, 2, 22 and 31 to 33 run the `dense` kernel.
 
 | Field | Meaning |
 |-------|---------|
-| `aliases` | Names of kernels. An alias has the fields `backend`, `quant_attention_config` and `sparse_attention_config`. |
+| `aliases` | Names of kernels. An alias has the fields `backend`, `quant_attention_config` and `sparse_attention_config`. The config replaces each alias by its kernel when it loads. |
 | `kernel` | Alias of the default kernel. Use it in place of the three kernel fields of `attention_config`. |
 | `overrides` | Ordered list of rules. |
 
@@ -534,41 +534,38 @@ A rule has these fields:
 | `modules` | PyTorch names of modules, for example `blocks` or `blocks.*.attn1`. A name covers the module and each module under it. A name can start with the component name, for example `transformer_2.blocks`. `"*"` covers each attention layer. |
 | `layers` | Layer numbers and dash ranges. The layer number is the first number in the PyTorch name of the layer. |
 | `steps` | Denoising step numbers and dash ranges. Step 0 is the first step. `"10-"` is step 10 and each step after it. |
-| `tokens` | Dash range of the token count of a transformer call. The count is the number of tokens that the blocks of the transformer receive. |
 | `inputs` | Media types that the request must have as references: `image`, `video` or `audio`. |
 | `outputs` | `image` for a request of one frame, or `video` for a request of more frames. |
-| `kernel` | Alias of the kernel that the rule selects. |
+| `kernel` | The kernel that the rule selects: an alias, or the three kernel fields. |
 | `overrides` | Nested rules. A nested rule also has the conditions of the rules above it. |
 
 The rules have this behavior:
 
 - A rule applies when all of its conditions hold. The last rule that applies to a layer selects
-  the kernel of that layer.
+  the kernel of that layer. A layer without a rule that applies runs the kernel that it runs
+  without `overrides`.
 - A rule is strict. Each layer that the rule covers must run the kernel of the rule without a
   replacement backend. If a layer cannot, the load stops before the weights load, and the error
-  names the layers. The default kernel keeps its replacement backends.
+  names the rule and the layers. The default kernel keeps its replacement backends.
+- A rule states its kernel literally. A rule that names the default kernel builds that kernel
+  for its layers, without the replacement backends of the default kernel.
 - A rule without `modules` covers each attention layer. A model with more than one list of
   blocks needs `modules` in each rule. Examples are the `language_model` and `gen_layers` of
   Cosmos3, and the `transformer` and `transformer_2` of Wan 2.2.
 - A rule with `steps` does not apply to a layer that runs one time for a request, such as the
   `language_model` layers of Cosmos3. The load logs a warning.
-- The first transformer call with new input shapes measures its token count. A rule with
-  `tokens` applies from the next call with these shapes. Warmup measures the shapes that it
-  runs.
 - `overrides` replaces the older switches. With `overrides`, do not set `ignore` or
   `ignore_steps` of `quant_attention_config`, `disabled_until_timestep` or `dense_layers` of
   `sparse_attention_config`, or `ignore_steps` of `quant_config`. State the layers and the steps
   as rules.
 - The sparsity schedule of a calibrated checkpoint applies to the default kernel only.
-- The load logs each rule with its kernel and its number of layers.
-- Warmup runs each combination of kernels that a warmup request can use. Each combination has
-  its own CUDA graphs.
+- The load logs the number of layers that build the kernel of each rule.
+- Warmup runs each combination of kernels that a request of the warmup shape can use. Each
+  combination has its own CUDA graphs.
+- Without `overrides`, the pipeline runs the same code as before.
 
-Cosmos3 and Wan have tests with rules. Other models log a warning at load. These limits
-apply:
+These limits apply:
 
-- Cosmos3 Sim does not report its denoising steps, and calls its transformer outside
-  `forward`. Rules with `steps` or `tokens` do not apply to it, and a warning says so.
 - Wan runs Video Sparse Attention only as the default kernel. Rules can select other kernels
   for some layers and steps.
 - FLUX does not select a kernel by a rule on a layer with static CUTEDSL E4M3 attention.

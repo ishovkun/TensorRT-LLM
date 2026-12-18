@@ -49,7 +49,6 @@ from tensorrt_llm.visual_gen.params import (
     is_declared_type,
 )
 
-from .attention.kernel_rules import AttentionKernelRules
 from .cache import CacheDiTAccelerator, SeaCacheAccelerator, TeaCacheAccelerator
 from .checkpoints import WeightLoader
 from .cuda_graph_runner import (
@@ -59,6 +58,7 @@ from .cuda_graph_runner import (
     SharedGraphPool,
     wrap_blocks_with_cuda_graphs,
 )
+from .kernel_overrides import KernelOverrides
 from .mapping import _VisualGenAutotuneDist
 from .modules.vae.parallel_vae_interface import ParallelVAEFactory
 from .offloading import OffloadPipelineStage, PipelineOffloader, transformer_component_offload_name
@@ -356,7 +356,11 @@ class BasePipeline(nn.Module):
     """
 
     # The rules of ``attention_config.overrides``; None without them.
-    attention_kernel_rules: Optional[AttentionKernelRules] = None
+    kernel_overrides: Optional[KernelOverrides] = None
+    # The step and the request that the rules match.
+    _kernel_facts: Dict[str, Any] = {"step": None, "inputs": frozenset(), "outputs": "image"}
+    # The step and the request of a warmup run. They replace _kernel_facts in that run.
+    _warmup_kernel_facts: Optional[Dict[str, Any]] = None
 
     supports_image_edit: bool = False
     # Opt in only after implementing per-request noise and batched media output.
@@ -411,7 +415,7 @@ class BasePipeline(nn.Module):
 
         # Initialize transformer
         self._init_transformer_quant_paths()
-        self.attention_kernel_rules = AttentionKernelRules.create(self)
+        self._init_kernel_overrides()
 
         self._install_nccl_window_tensor_scope_hooks()
 
@@ -442,8 +446,16 @@ class BasePipeline(nn.Module):
             contextlib.nullcontext() if self._is_warmup else self._profiler.request_scope()
         )
         params = getattr(args[0], "params", None) if args else None
-        if self.attention_kernel_rules is not None and isinstance(params, VisualGenParams):
-            self.attention_kernel_rules.begin_request(params)
+        if isinstance(params, VisualGenParams):
+            self._select_kernels(
+                step=None,
+                inputs=frozenset(
+                    media
+                    for media in ("image", "video", "audio")
+                    if getattr(params, f"{media}_reference", None)
+                ),
+                outputs="image" if (params.num_frames or 1) == 1 else "video",
+            )
         held = []
         if not capture:
             for runner in getattr(self, "_cuda_graph_runners", {}).values():
@@ -547,8 +559,7 @@ class BasePipeline(nn.Module):
                     bf16_state = state.get("bf16_attention_metadata_state")
                     if bf16_state is not None:
                         bf16_state["denoise_step"] = denoise_step
-        if self.attention_kernel_rules is not None:
-            self.attention_kernel_rules.set_step(None if step is None else (step, denoise_step[1]))
+        self._select_kernels(step=step)
 
     def _fixed_pipeline_quant_config(self, linear_quant_ignored: bool) -> "DiffusionPipelineConfig":
         configs = {
@@ -574,6 +585,88 @@ class BasePipeline(nn.Module):
                 "attention": primary.attention,
             }
         )
+
+    def _init_kernel_overrides(self) -> None:
+        """Build the kernels that the rules of ``attention_config.overrides`` select.
+
+        An attention layer takes these rules when it has ``build_kernel`` and ``bind_kernel``.
+        """
+        attention = self.pipeline_config.attention
+        if not attention.overrides:
+            return
+        section = "attention_config"
+        overrides = KernelOverrides({section: attention})
+        layers = [
+            (f"{component}.{name}", module)
+            for component in self.transformer_components
+            for name, module in getattr(self, component).named_modules()
+            if hasattr(module, "build_kernel") and hasattr(module, "bind_kernel")
+        ]
+        if not layers:
+            raise ValueError(
+                "attention_config.overrides is set, but the model has no attention layer that "
+                "takes kernel rules."
+            )
+        kernels = overrides.kernels(
+            [name for name, _ in layers],
+            section,
+            without_steps=[
+                name for name, layer in layers if getattr(layer, "runs_once_per_request", False)
+            ],
+        )
+        refused: Dict[Tuple[str, str], List[str]] = {}
+        for name, layer in layers:
+            for kernel, where in kernels[name].items():
+                try:
+                    built = layer.build_kernel(kernel)
+                except (ValueError, NotImplementedError) as error:
+                    refused.setdefault((where, str(error)), []).append(name)
+                    continue
+                overrides.add(name, kernel, built, section)
+        if refused:
+            reasons = "; ".join(
+                f"{where}: {reason} ({len(names)} layers: {', '.join(names[:8])}"
+                + (", ..." if len(names) > 8 else "")
+                + ")"
+                for (where, reason), names in refused.items()
+            )
+            raise ValueError(
+                f"The kernel of a rule cannot run on each layer that the rule covers. {reasons}"
+            )
+        # Each layer that a rule covers, with the kernel that it runs without the rules.
+        self._kernel_layers = [
+            (name, layer, layer.kernel) for name, layer in layers if kernels[name]
+        ]
+        for component in self.transformer_components:
+            getattr(self, component).kernel_override_layers = [
+                layer for name, layer, _ in self._kernel_layers if name.startswith(f"{component}.")
+            ]
+        self.kernel_overrides = overrides
+        built_on: Dict[str, int] = {}
+        for name, _ in layers:
+            for where in kernels[name].values():
+                built_on[where] = built_on.get(where, 0) + 1
+        logger.info(
+            "Attention kernel rules: "
+            + ", ".join(
+                f"the kernel of {where} on {count} layers" for where, count in built_on.items()
+            )
+        )
+        self._select_kernels()
+
+    def _select_kernels(self, **facts: Any) -> None:
+        """Bind the kernel that the rules of ``attention_config.overrides`` select on each layer.
+
+        Args:
+            **facts: The changes of the step and of the request: ``step``, ``inputs`` and
+                ``outputs`` of ``KernelOverrides.get``.
+        """
+        if self.kernel_overrides is None:
+            return
+        self._kernel_facts = {**self._kernel_facts, **facts}
+        facts = self._warmup_kernel_facts or self._kernel_facts
+        for name, layer, default in self._kernel_layers:
+            layer.bind_kernel(self.kernel_overrides.get(name, "attention_config", default, **facts))
 
     def _init_transformer_quant_paths(self) -> None:
         """Build a second native Transformer only for Linear step exclusions."""
@@ -1699,17 +1792,26 @@ class BasePipeline(nn.Module):
             self._publish_denoise_step(None)
 
     def _run_fixed_warmup_pass(self, shapes, steps) -> None:
-        rules = self.attention_kernel_rules
         for height, width, num_frames in shapes:
-            # With kernel rules, one run for each kernel table that a request of this shape has.
-            for _ in rules.warmup_cases(num_frames) if rules is not None else (None,):
-                anchor = self._nccl_window_tensor_scope_anchor()
-                if anchor is None:
-                    self._run_warmup(height, width, num_frames, steps)
-                else:
-                    with discard_nccl_window_tensor_outputs(anchor):
+            # With kernel rules, one run for each set of kernels that a request of this shape
+            # can use.
+            runs: Iterable[Optional[Dict[str, Any]]] = (None,)
+            if self.kernel_overrides is not None:
+                runs = self.kernel_overrides.warmup_facts(
+                    "image" if (num_frames or 1) == 1 else "video"
+                )
+            try:
+                for facts in runs:
+                    self._warmup_kernel_facts = facts
+                    anchor = self._nccl_window_tensor_scope_anchor()
+                    if anchor is None:
                         self._run_warmup(height, width, num_frames, steps)
-                torch.cuda.synchronize()
+                    else:
+                        with discard_nccl_window_tensor_outputs(anchor):
+                            self._run_warmup(height, width, num_frames, steps)
+                    torch.cuda.synchronize()
+            finally:
+                self._warmup_kernel_facts = None
 
     def _run_warmup(self, height: int, width: int, num_frames: int, steps: int) -> None:
         """Run warmup for a single shape. Subclasses must override.
