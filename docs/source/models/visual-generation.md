@@ -491,6 +491,90 @@ Attention dominates a denoising step at high resolution or long video length. Vi
 
 Skip Softmax and SOL share the `disabled_until_timestep` schedule that keeps the high-noise prefix dense, and every algorithm participates in the CUDA Graph key so dense and sparse phases never share a graph. Configuration, requirements and Python/YAML examples for each algorithm are in [VisualGen Sparse Attention](../features/visualgen-sparse-attention.md).
 
+### Attention Kernel Rules
+
+`attention_config` states one attention kernel for the model: a `backend`, an optional
+`quant_attention_config` and an optional `sparse_attention_config`. Kernel rules select another
+kernel for some layers, some denoising steps or some requests.
+
+```yaml
+attention_config:
+  aliases:
+    dense:
+      backend: CUDNN
+    fp8:
+      backend: CUDNN
+      quant_attention_config:
+        qk_dtype: fp8
+        v_dtype: fp8
+  kernel: dense
+  overrides:
+    - modules: gen_layers
+      steps: ["10-"]
+      tokens: "20000-"
+      kernel: fp8
+      overrides:
+        - layers: [1, 2, 22, "31-33"]
+          kernel: dense
+```
+
+This Cosmos3 example runs the `fp8` kernel in the generator layers from step 10, for requests
+with 20000 tokens or more. Layers 1, 2, 22 and 31 to 33 keep the `dense` kernel.
+
+| Field | Meaning |
+|-------|---------|
+| `aliases` | Names of kernels. An alias has the fields `backend`, `quant_attention_config` and `sparse_attention_config`. |
+| `kernel` | Alias of the default kernel. Use it in place of the three kernel fields of `attention_config`. |
+| `overrides` | Ordered list of rules. |
+
+A rule has these fields:
+
+| Field | Meaning |
+|-------|---------|
+| `modules` | PyTorch names of modules, for example `blocks` or `blocks.*.attn1`. A name covers the module and each module under it. A name can start with the component name, for example `transformer_2.blocks`. `"*"` covers each attention layer. |
+| `layers` | Layer numbers and dash ranges. The layer number is the first number in the PyTorch name of the layer. |
+| `steps` | Denoising step numbers and dash ranges. Step 0 is the first step. `"10-"` is step 10 and each step after it. |
+| `tokens` | Dash range of the token count of a transformer call. The count is the number of tokens that the blocks of the transformer receive. |
+| `inputs` | Media types that the request must have as references: `image`, `video` or `audio`. |
+| `outputs` | `image` for a request of one frame, or `video` for a request of more frames. |
+| `kernel` | Alias of the kernel that the rule selects. |
+| `overrides` | Nested rules. A nested rule also has the conditions of the rules above it. |
+
+The rules have this behavior:
+
+- A rule applies when all of its conditions hold. The last rule that applies to a layer selects
+  the kernel of that layer.
+- A rule is strict. Each layer that the rule covers must run the kernel of the rule without a
+  replacement backend. If a layer cannot, the load stops before the weights load, and the error
+  names the layers. The default kernel keeps its replacement backends.
+- A rule without `modules` covers each attention layer. A model with more than one list of
+  blocks needs `modules` in each rule. Examples are the `language_model` and `gen_layers` of
+  Cosmos3, and the `transformer` and `transformer_2` of Wan 2.2.
+- A rule with `steps` does not apply to a layer that runs one time for a request, such as the
+  `language_model` layers of Cosmos3. The load logs a warning.
+- The first transformer call with new input shapes measures its token count. A rule with
+  `tokens` applies from the next call with these shapes. Warmup measures the shapes that it
+  runs.
+- `overrides` replaces the older switches. With `overrides`, do not set `ignore` or
+  `ignore_steps` of `quant_attention_config`, `disabled_until_timestep` or `dense_layers` of
+  `sparse_attention_config`, or `ignore_steps` of `quant_config`. State the layers and the steps
+  as rules.
+- The sparsity schedule of a calibrated checkpoint applies to the default kernel only.
+- The load logs each rule with its kernel and its number of layers.
+- Warmup runs each combination of kernels that a warmup request can use. Each combination has
+  its own CUDA graphs.
+
+Cosmos3 and Wan have tests with rules. Other models log a warning at load. These limits
+apply:
+
+- Cosmos3 Sim does not report its denoising steps, and calls its transformer outside
+  `forward`. Rules with `steps` or `tokens` do not apply to it, and a warning says so.
+- Wan runs Video Sparse Attention only as the default kernel. Rules can select other kernels
+  for some layers and steps.
+- FLUX does not select a kernel by a rule on a layer with static CUTEDSL E4M3 attention.
+- LTX-2 does not select a kernel by a rule on a layer with a stage-2 Ulysses topology.
+- MiniMax-H3 does not support `overrides`.
+
 ### CPU Offloading
 
 CPU offloading stages move selected Wan, Cosmos3 T2V, and MiniMax-H3 pipeline components between CPU and GPU to reduce peak GPU memory usage; enable it with `cpu_offload_config.enable: true`.
