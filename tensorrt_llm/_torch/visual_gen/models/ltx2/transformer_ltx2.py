@@ -231,6 +231,15 @@ class LTX2Attention(Attention):
         else:
             self.to_gate_logits = None
 
+    def build_kernel(self, attention_config) -> dict:
+        # set_active_attn() binds the stacks of the default kernel.
+        if self._attn_stage2 is not self._attn_default:
+            raise NotImplementedError(
+                "LTX-2 does not yet select a kernel by a rule on a layer with a stage-2 "
+                "Ulysses topology."
+            )
+        return super().build_kernel(attention_config)
+
     def set_active_attn(self, is_stage2: bool = False) -> None:
         """Select the topology stack ``self.attn`` points at.
 

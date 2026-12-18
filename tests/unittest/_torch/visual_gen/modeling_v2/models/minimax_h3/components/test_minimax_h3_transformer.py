@@ -25,6 +25,7 @@ from diffusers.models.transformers.transformer_minimax_h3 import (
     MiniMaxH3Transformer3DModel as HFMiniMaxH3Transformer3DModel,
 )
 
+from tensorrt_llm._torch.visual_gen.attention.kernel_rules import AttentionKernelRules
 from tensorrt_llm._torch.visual_gen.config import (
     DiffusionModelConfig,
     create_attention_metadata_state,
@@ -326,6 +327,29 @@ def test_vsa_gate_loads_bf16_weights_with_dynamic_quantization(algo: QuantAlgo) 
     weight = torch.linspace(-0.25, 0.25, 128 * 128, dtype=torch.bfloat16).reshape(128, 128)
     assert gate.load_checkpoint(name, {f"{name}.weight": weight}, config) == []
     torch.testing.assert_close(gate.weight, weight, rtol=0, atol=0)
+
+
+def test_attention_refuses_kernel_rules() -> None:
+    config = _make_model_config()
+    config.skip_create_weights_in_init = True
+    config.attention = AttentionConfig(
+        aliases={"plain": {"backend": "VANILLA"}}, overrides=[{"kernel": "plain"}]
+    )
+    block = nn.Module()
+    block.attn = attention_module.MiniMaxH3Attention(
+        model_config=config,
+        hidden_size=128,
+        num_attention_heads=1,
+        attention_head_dim=128,
+        qk_norm_eps=1e-5,
+        layer_idx=0,
+        module_name="transformer_blocks.0.attn",
+    )
+    model = nn.Module()
+    model.model_config = config
+    model.transformer_blocks = nn.ModuleList([block])
+    with pytest.raises(ValueError, match="MiniMax-H3 does not yet support attention_config"):
+        AttentionKernelRules({"transformer": model})
 
 
 def test_vsa_direct_construction_validates_quant_exclusions() -> None:

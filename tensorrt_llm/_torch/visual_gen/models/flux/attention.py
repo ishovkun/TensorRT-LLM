@@ -67,16 +67,8 @@ class FluxJointAttention(Attention):
         module_name: Optional[str] = None,
         supports_static_e4m3_attention: bool = True,
     ):
-        quant_attention_config = (
-            config.attention.quant_attention_config if config is not None else None
-        )
-        requests_static_e4m3_attention = bool(
-            config is not None
-            and config.attention.backend == "CUTEDSL"
-            and isinstance(quant_attention_config, QuantAttentionConfig)
-            and quant_attention_config.qk_dtype == "fp8"
-            and quant_attention_config.v_dtype == "fp8"
-            and quant_attention_config.v_scale_granularity == "per_tensor"
+        requests_static_e4m3_attention = (
+            config is not None and self._requests_static_e4m3_attention(config.attention)
         )
         if requests_static_e4m3_attention and not supports_static_e4m3_attention:
             raise ValueError(
@@ -184,6 +176,29 @@ class FluxJointAttention(Attention):
                 reduce_output=True,
                 override_tp_sharding=(self.local_kv_dim_start, self.local_kv_dim_end),
             )
+
+    @staticmethod
+    def _requests_static_e4m3_attention(attention_config) -> bool:
+        recipe = attention_config.quant_attention_config
+        return bool(
+            attention_config.backend == "CUTEDSL"
+            and isinstance(recipe, QuantAttentionConfig)
+            and recipe.qk_dtype == "fp8"
+            and recipe.v_dtype == "fp8"
+            and recipe.v_scale_granularity == "per_tensor"
+        )
+
+    def build_kernel(self, attention_config) -> dict:
+        # The layer loads the static Q/K/V scales and selects its Q/K/V path for the default
+        # kernel.
+        if self.requires_static_e4m3_attention or self._requests_static_e4m3_attention(
+            attention_config
+        ):
+            raise NotImplementedError(
+                "FLUX does not yet select a kernel by a rule on a layer with static CUTEDSL "
+                "E4M3 attention."
+            )
+        return super().build_kernel(attention_config)
 
     def load_static_e4m3_attention_scales(
         self,

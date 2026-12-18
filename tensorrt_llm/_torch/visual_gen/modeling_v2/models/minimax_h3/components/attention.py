@@ -22,6 +22,7 @@ import torch
 from torch import nn
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+from tensorrt_llm.visual_gen.args import AttentionKernelConfig
 from tensorrt_llm.visual_gen.sparse_attention import VideoSparseAttentionConfig
 
 from ..ops.qkv_qk_rope import h3_qkv_qk_norm_rope
@@ -208,6 +209,20 @@ class MiniMaxH3Attention(nn.Module):
 
     def _inner_attention_config(self, model_config: DiffusionModelConfig) -> DiffusionModelConfig:
         return _dense_attention_model_config(model_config)
+
+    def build_kernel(self, attention_config: AttentionKernelConfig) -> object:
+        """Build the kernel of this layer for an alias of ``attention_config.aliases``.
+
+        The kernel rules of the pipeline call it one time for each kernel that a rule of
+        ``attention_config.overrides`` selects on this layer, before the weights load. To take
+        kernel rules, return the adapter that ``create_h3_attention`` builds for
+        ``attention_config``, and make ``bind_kernel`` swap it into ``self.attn``.
+        """
+        raise NotImplementedError("MiniMax-H3 does not yet support attention_config.overrides.")
+
+    def bind_kernel(self, kernel: object) -> object:
+        """Make ``kernel`` the kernel of this layer and return the kernel that it replaces."""
+        raise NotImplementedError("MiniMax-H3 does not yet support attention_config.overrides.")
 
     def get_qkv(self, x):
         if self.use_async_ulysses:

@@ -58,6 +58,7 @@ _SHARED_SERVICES = {f"{_VG}.{name}" for name in _VISUAL_GEN_SERVICES} | {
     "tensorrt_llm.models.modeling_utils.QuantConfig",
     "tensorrt_llm.quantization.mode.QuantAlgo",
     "tensorrt_llm.visual_gen.args.AttentionConfig",
+    "tensorrt_llm.visual_gen.args.AttentionKernelConfig",
     "tensorrt_llm.visual_gen.args.BaseQuantAttentionConfig",
     "tensorrt_llm.visual_gen.args.DeCoQuantAttentionConfig",
     "tensorrt_llm.visual_gen.args.QuantAttentionConfig",

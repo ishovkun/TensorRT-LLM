@@ -684,9 +684,9 @@ class WanBlock(nn.Module):
         freqs = (freqs_cos, freqs_sin) if freqs_cos is not None and freqs_sin is not None else None
 
         attn1_kwargs = {}
-        if self.to_gate_compress is not None:
+        # A rule can bind a kernel without VSA to this layer. That kernel takes no gates.
+        if self.to_gate_compress is not None and self.attn1.sparse_algorithm == "vsa":
             attn1_kwargs["gate_compress"] = self.to_gate_compress(normed)
-        if self.to_gate_fine is not None:
             attn1_kwargs["gate_fine"] = self.to_gate_fine(normed)
 
         # Self-attention with RoPE. Async-ulysses dispatches to forward_async
@@ -953,6 +953,15 @@ class WanTransformer3DModel(BaseDiffusionModel):
         _attn_cfg = getattr(model_config, "attention", None)
         _sa_cfg = getattr(_attn_cfg, "sparse_attention_config", None) if _attn_cfg else None
         self._token_reorder = TokenReorder(resolve_token_order(_sa_cfg))
+        # The gates of the blocks and the VSA inputs of each step follow the default kernel.
+        if any(
+            getattr(kernel.sparse_attention_config, "algorithm", None) == "vsa"
+            for kernel in getattr(_attn_cfg, "aliases", {}).values()
+        ):
+            raise ValueError(
+                "Wan runs Video Sparse Attention only as the default kernel of attention_config. "
+                "Make the VSA alias the default kernel and select the other kernels in overrides."
+            )
 
         # LayerNorm weights in fp32 (matches internal float32 normalization; avoids bf16/fp32 mismatch).
         self.norm_out = LayerNorm(
