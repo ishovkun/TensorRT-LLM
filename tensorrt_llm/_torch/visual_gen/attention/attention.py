@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import math
+from collections import ChainMap
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Optional, Tuple
 
@@ -33,7 +34,7 @@ from .backends.parallel import wrap_parallel_attention
 from .backends.utils import create_attention, get_quant_algorithm, is_quant_excluded
 
 if TYPE_CHECKING:
-    from tensorrt_llm.visual_gen.args import AttentionConfig
+    from tensorrt_llm.visual_gen.args import AttentionConfig, AttentionKernelConfig
 
 
 def _needs_cudnn_fp8_fallback(attention_config: Optional["AttentionConfig"]) -> bool:
@@ -124,10 +125,40 @@ class Attention(nn.Module):
             "all-reduce for cross-head RMSNorm variance. Disable fuse_qk_norm_rope for TP>1."
         )
         self.interleave = interleave
+        self.qk_norm = qk_norm
+        self.qk_norm_mode = qk_norm_mode
+        self.layer_idx = layer_idx if layer_idx is not None else 0
+        self.module_name = self._qualified_module_name(config.component_name, module_name)
+        # Whether to_out takes the FP8 attention output with its static input scale.
+        self._fp8_to_out = False
+        self._model_config = config
+        self._kernel_parallel_args = (enable_sequence_parallel, async_ulysses)
+        self._init_modules(config, eps)
+        self._init_kernel(config)
+
+    # The attributes that hold the attention kernel of the layer.
+    _KERNEL_STATE = (
+        "attn_backend",
+        "sparse_algorithm",
+        "sparse_params",
+        "_quantization_excluded",
+        "_attn",
+        "_bf16_attn",
+        "_masked_attn",
+        "_fp8_qkv_producer",
+    )
+
+    def _init_kernel(self, config: DiffusionModelConfig, by_rule: bool = False) -> None:
+        """Set the attributes in ``_KERNEL_STATE`` for the kernel of ``config.attention``.
+
+        ``by_rule`` is true for a kernel that a rule of ``attention_config.overrides`` selects.
+        Such a kernel does not follow the sparse schedule and the ignore list of the checkpoint.
+        """
+        enable_sequence_parallel, _ = self._kernel_parallel_args
+        separate_qkv_is_self_attention = self.separate_qkv_is_self_attention
 
         # Select compute backend (orthogonal to parallelism)
         vgm = config.visual_gen_mapping
-        ulysses_size = vgm.ulysses_size if vgm else 1
         cp_size = vgm.cp_size if vgm else 1
         base_backend = config.attention.backend
         sparse_config = config.attention.sparse_attention_config
@@ -210,14 +241,19 @@ class Attention(nn.Module):
                 f"ulysses or cfg parallelism instead."
             )
         self.attn_backend = backend_name
-        self.qk_norm = qk_norm
-        self.qk_norm_mode = qk_norm_mode
-        self.layer_idx = layer_idx if layer_idx is not None else 0
-        self.module_name = self._qualified_module_name(config.component_name, module_name)
+        self.sparse_algorithm = sparse_algorithm
         recipe = config.attention.quant_attention_config
         self._quantization_excluded = recipe is not None and is_quant_excluded(
             recipe, self.module_name
         )
+        self._init_kernel_backends(config, by_rule, masked_fallback_backend)
+
+    def _init_modules(self, config: DiffusionModelConfig, eps: float) -> None:
+        """Create the projections, the Q/K norms and the output layer."""
+        enable_sequence_parallel, _ = self._kernel_parallel_args
+        qk_norm_mode = self.qk_norm_mode
+        vgm = config.visual_gen_mapping
+        ulysses_size = vgm.ulysses_size if vgm else 1
         self.eps = eps
 
         self.q_dim = self.num_attention_heads * self.head_dim
@@ -301,6 +337,26 @@ class Attention(nn.Module):
             ]
         )
 
+    def _init_kernel_backends(
+        self, config: DiffusionModelConfig, by_rule: bool, masked_fallback_backend: Optional[str]
+    ) -> None:
+        """Create the backends of the kernel that ``_init_kernel`` selects."""
+        enable_sequence_parallel, async_ulysses = self._kernel_parallel_args
+        qk_norm_mode = self.qk_norm_mode
+        backend_name = self.attn_backend
+        vgm = config.visual_gen_mapping
+        ulysses_size = vgm.ulysses_size if vgm else 1
+        sparse_config = config.attention.sparse_attention_config
+        is_separate_qkv_cross_attention = (
+            self.qkv_mode == QKVMode.SEPARATE_QKV and not self.separate_qkv_is_self_attention
+        )
+        # The kernels of one alias share their plan caches, and read the step of the component.
+        metadata_state = None
+        if by_rule:
+            metadata_state = self._attention_metadata_state.setdefault(
+                ("kernel", id(config.attention)),
+                ChainMap(create_attention_metadata_state(), self._attention_metadata_state),
+            )
         # Ulysses (head-sharding) is orthogonal to CP (sequence-sharding), so it
         # composes with pure-Ulysses, Attention2D and async alike, including for
         # SEPARATE_QKV cross-attn. Ring + SEPARATE_QKV is the only unsupported
@@ -327,6 +383,7 @@ class Attention(nn.Module):
             sparse_params = sparse_config.to_sparse_params(
                 module_name=self.module_name,
                 pretrained_config=config.pretrained_config,
+                follow_checkpoint_schedule=not by_rule,
             )
         elif isinstance(sparse_config, SolAttentionConfig) and backend_name in (
             "TRTLLM",
@@ -347,6 +404,7 @@ class Attention(nn.Module):
             config,
             num_heads=backend_num_heads,
             num_kv_heads=backend_num_kv_heads,
+            metadata_state=metadata_state,
             enable_sequence_parallel=enable_sequence_parallel,
             use_ulysses=use_ulysses,
             async_ulysses=use_ulysses and async_ulysses,
@@ -358,6 +416,7 @@ class Attention(nn.Module):
                 backend=masked_fallback_backend,
                 num_heads=backend_num_heads,
                 num_kv_heads=backend_num_kv_heads,
+                metadata_state=metadata_state,
                 enable_sequence_parallel=enable_sequence_parallel,
                 use_ulysses=use_ulysses,
                 async_ulysses=use_ulysses and async_ulysses,
@@ -382,7 +441,40 @@ class Attention(nn.Module):
         # sqrt(softmax_scale * log2(e)) on Q and K: the FP16-softmax kernels take no softmax scale.
         self._fp8_qk_mul = math.sqrt(LOG2E / math.sqrt(self.head_dim))
         # The FP8 attention output is quantized with to_out's static input scale; BF16 while False.
-        self._fp8_output = False
+        self._fp8_output = self._fp8_to_out and self._kernel_gives_fp8_output()
+
+    def build_kernel(self, attention_config: "AttentionKernelConfig") -> dict:
+        """Build the kernel of this layer for ``attention_config`` and return it unbound.
+
+        Raises:
+            ValueError: The layer cannot run the kernel with the backend that the config names.
+        """
+        bound = self.bind_kernel({})
+        try:
+            config = self._model_config.model_copy(update={"attention": attention_config})
+            self._init_kernel(config, by_rule=True)
+            if self.attn_backend != attention_config.backend:
+                raise ValueError(
+                    f"{type(self).__name__} runs the {attention_config.backend} backend on "
+                    f"{self.attn_backend}"
+                )
+            return self.bind_kernel({})
+        finally:
+            self.bind_kernel(bound)
+
+    def bind_kernel(self, kernel: dict) -> dict:
+        """Make ``kernel`` the kernel of this layer and return the kernel that it replaces."""
+        bound = {name: self.__dict__[name] for name in self._KERNEL_STATE}
+        self.__dict__.update(kernel)
+        self._fp8_output = self._fp8_to_out and self._kernel_gives_fp8_output()
+        return bound
+
+    def _kernel_gives_fp8_output(self) -> bool:
+        return bool(
+            self._fp8_qkv_producer
+            and self._bf16_attn is None
+            and self._attn.accepts_fp8_qkv(fp8_output=True)
+        )
 
     def _create_attention_backends(
         self,
@@ -391,9 +483,15 @@ class Attention(nn.Module):
         num_heads: int,
         num_kv_heads: int,
         backend: Optional[str] = None,
+        metadata_state: Optional[dict] = None,
         **parallel_kwargs,
     ) -> tuple[AttentionBackend, AttentionBackend | None]:
-        """Build native backend stacks with fixed recipes and independent plan caches."""
+        """Build native backend stacks with fixed recipes and independent plan caches.
+
+        ``metadata_state`` holds the plan caches; the state of the component by default.
+        """
+        if metadata_state is None:
+            metadata_state = self._attention_metadata_state
 
         def build(attention_config, metadata_state):
             inner = create_attention(
@@ -414,13 +512,13 @@ class Attention(nn.Module):
 
         if self._quantization_excluded:
             attention = config.attention.model_copy(update={"quant_attention_config": None})
-            return build(attention, self._attention_metadata_state), None
+            return build(attention, metadata_state), None
 
-        default = build(config.attention, self._attention_metadata_state)
+        default = build(config.attention, metadata_state)
         recipe = config.attention.quant_attention_config
         bf16 = None
         if recipe is not None and recipe.ignore_steps:
-            metadata = self._attention_metadata_state.setdefault(
+            metadata = metadata_state.setdefault(
                 "bf16_attention_metadata_state", create_attention_metadata_state()
             )
             bf16 = build(
@@ -724,12 +822,8 @@ class Attention(nn.Module):
         (FP8 Q/K/V producer on, an e4m3-output kernel for this head layout and a static FP8
         to_out). Off with step exclusions, whose steps return BF16 from the BF16 backend."""
         to_out = self.to_out[0]
-        self._fp8_output = bool(
-            self._fp8_qkv_producer
-            and self._bf16_attn is None
-            and self._attn.accepts_fp8_qkv(fp8_output=True)
-            and to_out.quant_method.supports_cublas_epilogues(to_out)
-        )
+        self._fp8_to_out = bool(to_out.quant_method.supports_cublas_epilogues(to_out))
+        self._fp8_output = self._fp8_to_out and self._kernel_gives_fp8_output()
         return self._fp8_output
 
     def apply_packed_qk_norm_rope_fp8(

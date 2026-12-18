@@ -31,6 +31,7 @@ from tensorrt_llm.logger import logger
 from ..nccl_window_graph import nccl_window_graph_capture
 from ..nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
 from ..utils import make_weak_ref
+from .attention.kernel_rules import AttentionKernelRules
 
 # Extra-key values the runner resolved host-side for the call it is currently
 # capturing. CUDA-graph capture forbids device-to-host syncs, so anything a
@@ -304,6 +305,7 @@ class CUDAGraphRunner:
         - On subsequent calls with the same graph key: replays the graph
         - Falls back to eager if disabled
         """
+        AttentionKernelRules.register_cuda_graph_key(getattr(fn, "__self__", None), self)
 
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):

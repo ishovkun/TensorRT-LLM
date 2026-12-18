@@ -868,7 +868,9 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
         ) or (recipe is not None and bool(recipe.ignore_steps))
         attention_metadata_state = (
             create_attention_metadata_state()
-            if attention_cfg.backend in ("TRTLLM", "FLASHINFER") or needs_quant_ignore_state
+            if attention_cfg.backend in ("TRTLLM", "FLASHINFER")
+            or needs_quant_ignore_state
+            or attention_cfg.overrides
             else None
         )
 

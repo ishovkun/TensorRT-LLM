@@ -42,8 +42,14 @@ from tensorrt_llm.inputs.media_io import MediaModality
 from tensorrt_llm.llmapi.utils import StrictBaseModel
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.visual_gen.params import MediaRole, declared_type_mismatch, is_declared_type
+from tensorrt_llm.visual_gen.params import (
+    MediaRole,
+    VisualGenParams,
+    declared_type_mismatch,
+    is_declared_type,
+)
 
+from .attention.kernel_rules import AttentionKernelRules
 from .cache import CacheDiTAccelerator, SeaCacheAccelerator, TeaCacheAccelerator
 from .checkpoints import WeightLoader
 from .cuda_graph_runner import (
@@ -349,6 +355,9 @@ class BasePipeline(nn.Module):
     Base class for diffusion pipelines.
     """
 
+    # The rules of ``attention_config.overrides``; None without them.
+    attention_kernel_rules: Optional[AttentionKernelRules] = None
+
     supports_image_edit: bool = False
     # Opt in only after implementing per-request noise and batched media output.
     supports_dynamic_batching: bool = False
@@ -402,6 +411,7 @@ class BasePipeline(nn.Module):
 
         # Initialize transformer
         self._init_transformer_quant_paths()
+        self.attention_kernel_rules = AttentionKernelRules.create(self)
 
         self._install_nccl_window_tensor_scope_hooks()
 
@@ -431,6 +441,9 @@ class BasePipeline(nn.Module):
         profiler_scope = (
             contextlib.nullcontext() if self._is_warmup else self._profiler.request_scope()
         )
+        params = getattr(args[0], "params", None) if args else None
+        if self.attention_kernel_rules is not None and isinstance(params, VisualGenParams):
+            self.attention_kernel_rules.begin_request(params)
         held = []
         if not capture:
             for runner in getattr(self, "_cuda_graph_runners", {}).values():
@@ -534,6 +547,8 @@ class BasePipeline(nn.Module):
                     bf16_state = state.get("bf16_attention_metadata_state")
                     if bf16_state is not None:
                         bf16_state["denoise_step"] = denoise_step
+        if self.attention_kernel_rules is not None:
+            self.attention_kernel_rules.set_step(None if step is None else (step, denoise_step[1]))
 
     def _fixed_pipeline_quant_config(self, linear_quant_ignored: bool) -> "DiffusionPipelineConfig":
         configs = {
@@ -1684,14 +1699,17 @@ class BasePipeline(nn.Module):
             self._publish_denoise_step(None)
 
     def _run_fixed_warmup_pass(self, shapes, steps) -> None:
+        rules = self.attention_kernel_rules
         for height, width, num_frames in shapes:
-            anchor = self._nccl_window_tensor_scope_anchor()
-            if anchor is None:
-                self._run_warmup(height, width, num_frames, steps)
-            else:
-                with discard_nccl_window_tensor_outputs(anchor):
+            # With kernel rules, one run for each kernel table that a request of this shape has.
+            for _ in rules.warmup_cases(num_frames) if rules is not None else (None,):
+                anchor = self._nccl_window_tensor_scope_anchor()
+                if anchor is None:
                     self._run_warmup(height, width, num_frames, steps)
-            torch.cuda.synchronize()
+                else:
+                    with discard_nccl_window_tensor_outputs(anchor):
+                        self._run_warmup(height, width, num_frames, steps)
+                torch.cuda.synchronize()
 
     def _run_warmup(self, height: int, width: int, num_frames: int, steps: int) -> None:
         """Run warmup for a single shape. Subclasses must override.

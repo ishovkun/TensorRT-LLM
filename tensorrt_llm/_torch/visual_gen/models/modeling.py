@@ -20,6 +20,7 @@ import torch
 import torch.nn as nn
 
 from tensorrt_llm._torch.attention.backends.sparse.timestep_phase import graph_phase_for_timestep
+from tensorrt_llm._torch.visual_gen.attention.kernel_rules import AttentionKernelRules
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.token_order import require_native_token_order
 from tensorrt_llm.visual_gen.args import VCQuantAttentionConfig
@@ -101,6 +102,7 @@ class BaseDiffusionModel(nn.Module):
         Subclasses should call ``super()`` unless they intentionally replace
         the shared registrations.
         """
+        AttentionKernelRules.register_cuda_graph_key(self, runner)
         quant_config = self.model_config.attention.quant_attention_config
         if quant_config is not None and quant_config.ignore_steps:
             state = self.model_config.attention_metadata_state
