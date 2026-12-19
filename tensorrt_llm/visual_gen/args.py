@@ -879,6 +879,8 @@ class AttentionConfig(AttentionKernelConfig):
         if not isinstance(data, dict):
             return data
         aliases = data.get("aliases") or {}
+        if not isinstance(aliases, dict):
+            return data
         kernel_fields = AttentionKernelConfig.model_fields
 
         def kernel_of(name: str, where: str) -> Any:
@@ -907,7 +909,7 @@ class AttentionConfig(AttentionKernelConfig):
             return expanded
 
         data = dict(data)
-        if data.get("kernel") is not None:
+        if isinstance(data.get("kernel"), str):
             stated = sorted(set(data) & set(kernel_fields))
             if stated:
                 raise ValueError(
@@ -915,10 +917,10 @@ class AttentionConfig(AttentionKernelConfig):
                     "beside it. Move them into the alias."
                 )
             kernel = kernel_of(data.pop("kernel"), "attention_config.kernel")
+            if isinstance(kernel, AttentionKernelConfig):
+                kernel = {name: getattr(kernel, name) for name in kernel_fields}
             if isinstance(kernel, dict):
                 data.update({name: kernel[name] for name in kernel_fields if name in kernel})
-            else:
-                data.update({name: getattr(kernel, name) for name in kernel_fields})
         if data.get("overrides"):
             data["overrides"] = expand(data["overrides"], "attention_config.overrides")
         return data
@@ -954,7 +956,7 @@ class AttentionConfig(AttentionKernelConfig):
                     (sparse, ("disabled_until_timestep", "dense_layers")),
                 )
                 for field in fields
-                if getattr(config, field, None)
+                if getattr(config, field, None) not in (None, [])
             ]
             if old:
                 raise ValueError(

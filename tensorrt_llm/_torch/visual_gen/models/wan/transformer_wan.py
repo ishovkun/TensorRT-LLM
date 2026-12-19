@@ -30,6 +30,7 @@ from tensorrt_llm._torch.modules.mlp import MLP
 from tensorrt_llm._torch.utils import Fp4QuantizedTensor, gelu_tanh
 from tensorrt_llm._torch.visual_gen.attention.attention import Attention, QKVMode
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+from tensorrt_llm._torch.visual_gen.kernel_overrides import rule_kernels
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
 from tensorrt_llm._torch.visual_gen.models.wan.utils_wan import (
     ResidualNormMode,
@@ -954,13 +955,8 @@ class WanTransformer3DModel(BaseDiffusionModel):
         _sa_cfg = getattr(_attn_cfg, "sparse_attention_config", None) if _attn_cfg else None
         self._token_reorder = TokenReorder(resolve_token_order(_sa_cfg))
         # The gates of the blocks and the VSA inputs of each step follow the default kernel.
-        rules = list(getattr(_attn_cfg, "overrides", ()))
-        for rule in rules:
-            rules.extend(rule.overrides)
-            if (
-                getattr(getattr(rule.kernel, "sparse_attention_config", None), "algorithm", "")
-                == "vsa"
-            ):
+        for kernel in rule_kernels(_attn_cfg):
+            if getattr(getattr(kernel, "sparse_attention_config", None), "algorithm", "") == "vsa":
                 raise ValueError(
                     "Wan runs Video Sparse Attention only as the default kernel of "
                     "attention_config. Make it the default kernel and select the other kernels "

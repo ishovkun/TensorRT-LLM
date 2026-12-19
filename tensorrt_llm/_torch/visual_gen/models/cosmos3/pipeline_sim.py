@@ -487,8 +487,10 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         self._decode_device = None if decode_device is None else torch.device(decode_device)
         self._decode_vae: Optional[WinoVae] = None
         # The model is built, without its weights: its attention says whether it reads a
-        # K/V cache, and the offloader which components the config offloads.
-        self._check_attention_backend()
+        # K/V cache, and the offloader which components the config offloads. A kernel rule
+        # checks its own kernel, so the check is for the default kernel.
+        with self._default_kernels():
+            self._check_attention_backend()
         self._check_decode_device()
 
     def _check_attention_backend(self) -> None:
@@ -1402,13 +1404,15 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 f"from {free / (1 << 30):.2f} GiB free at fraction {fraction}."
             )
         tf = self._tf
-        attention = tf.gen_layers[0].cross_attention.attn
-        if not attention.support_kv_cache_page_size(KV_TOKENS_PER_PAGE, self.dtype):
-            raise RuntimeError(
-                f"the {tf.gen_layers[0].cross_attention.attn_backend} attention backend has no "
-                f"kernel for {KV_TOKENS_PER_PAGE}-token K/V pages with head_dim "
-                f"{attention.head_dim} in {self.dtype} on this GPU; use the CUDNN backend."
-            )
+        # A kernel rule checks its own kernel, so the check is for the default kernel.
+        with self._default_kernels():
+            attention = tf.gen_layers[0].cross_attention.attn
+            if not attention.support_kv_cache_page_size(KV_TOKENS_PER_PAGE, self.dtype):
+                raise RuntimeError(
+                    f"the {tf.gen_layers[0].cross_attention.attn_backend} attention backend has "
+                    f"no kernel for {KV_TOKENS_PER_PAGE}-token K/V pages with head_dim "
+                    f"{attention.head_dim} in {self.dtype} on this GPU; use the CUDNN backend."
+                )
         self._kv_cache = BlockCausalKVCacheManager(
             tokens_per_page=KV_TOKENS_PER_PAGE,
             pool_tokens=self._pool_tokens,

@@ -246,6 +246,9 @@ class LTX2Attention(Attention):
         Called only via ``LTXModel.set_ulysses_topology``. A no-op when the two
         stacks alias one instance (no stage2 group, or cfg_size == 1).
         """
+        if self._attn_stage2 is self._attn_default:
+            # The layer keeps the kernel that it runs. A kernel rule can select that kernel.
+            return
         self._attn = self._attn_stage2 if is_stage2 else self._attn_default
         self._bf16_attn = self._bf16_attn_stage2 if is_stage2 else self._bf16_attn_default
         self.is_ulysses = isinstance(self.attn, UlyssesAttention)

@@ -21,7 +21,7 @@ import torch.nn as nn
 
 from tensorrt_llm._torch.attention.backends.sparse.timestep_phase import graph_phase_for_timestep
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
-from tensorrt_llm._torch.visual_gen.kernel_overrides import register_cuda_graph_key
+from tensorrt_llm._torch.visual_gen.kernel_overrides import register_cuda_graph_key, rule_kernels
 from tensorrt_llm._torch.visual_gen.token_order import require_native_token_order
 from tensorrt_llm.visual_gen.args import VCQuantAttentionConfig
 from tensorrt_llm.visual_gen.sparse_attention import BaseSparseAttentionConfig
@@ -110,7 +110,15 @@ class BaseDiffusionModel(nn.Module):
                 "attention_quant_ignored",
                 lambda *args, **kwargs: state.get("attention_quant_ignored", False),
             )
-        if isinstance(quant_config, VCQuantAttentionConfig) and not quant_config.repair_budget:
+        # The default kernel or the kernel of a rule can have the recipe.
+        quant_configs = [quant_config] + [
+            getattr(kernel, "quant_attention_config", None)
+            for kernel in rule_kernels(self.model_config.attention)
+        ]
+        if any(
+            isinstance(config, VCQuantAttentionConfig) and not config.repair_budget
+            for config in quant_configs
+        ):
             from tensorrt_llm._torch.visual_gen.attention.backends.trtllm import vc_smooth_phase
 
             # The tile-mean VC-Attention recipe switches its V-Smooth path by

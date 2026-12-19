@@ -30,10 +30,8 @@ pytestmark = pytest.mark.cpu_only
 SECTION = "attention_config"
 PLAIN = {"backend": "FA4"}
 CUDNN = {"backend": "CUDNN"}
-SPARSE = {
-    "backend": "CUTEDSL",
-    "sparse_attention_config": {"algorithm": "skip_softmax", "target_sparsity": 0.5},
-}
+SPARSE_CONFIG = {"algorithm": "skip_softmax", "target_sparsity": 0.5}
+SPARSE = {"backend": "CUTEDSL", "sparse_attention_config": SPARSE_CONFIG}
 ALIASES = {"plain": PLAIN, "cudnn": CUDNN, "sparse": SPARSE}
 
 
@@ -145,6 +143,23 @@ def test_kernels_with_the_same_content_are_one_key():
             },
             "sets ignore_steps",
         ),
+        (
+            {
+                "aliases": {
+                    **ALIASES,
+                    "dense": {
+                        "backend": "CUTEDSL",
+                        "sparse_attention_config": {**SPARSE_CONFIG, "disabled_until_timestep": 0},
+                    },
+                },
+                "overrides": [{"kernel": "dense"}],
+            },
+            "sets disabled_until_timestep",
+        ),
+        # A value of the wrong type is an error of its field.
+        ({"kernel": {"backend": "CUDNN"}}, "kernel"),
+        ({"aliases": {"bad": "CUDNN"}, "kernel": "bad"}, "aliases.bad"),
+        ({"aliases": ["plain"], "overrides": [{"kernel": "plain"}]}, "aliases"),
     ],
 )
 def test_config_refuses(fields, message):

@@ -298,6 +298,17 @@ class KernelOverrides:
         return list(facts.values())
 
 
+def rule_kernels(section: Any) -> List[Any]:
+    """Return the kernel of each rule in the ``overrides`` list of ``section``.
+
+    The list has the kernels of the nested rules. It does not have the default kernel.
+    """
+    rules = list(getattr(section, "overrides", None) or ())
+    for rule in rules:
+        rules.extend(rule.overrides)
+    return [rule.kernel for rule in rules if rule.kernel is not None]
+
+
 def register_cuda_graph_key(model: Any, runner: Any) -> None:
     """Give each set of kernels that the layers of ``model`` run its own CUDA graphs.
 

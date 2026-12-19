@@ -361,6 +361,8 @@ class BasePipeline(nn.Module):
     _kernel_facts: Dict[str, Any] = {"step": None, "inputs": frozenset(), "outputs": "image"}
     # The step and the request of a warmup run. They replace _kernel_facts in that run.
     _warmup_kernel_facts: Optional[Dict[str, Any]] = None
+    # Each layer that a rule covers: its name, the layer, and its kernel without the rules.
+    _kernel_layers: Iterable[Tuple[str, Any, Any]] = ()
 
     supports_image_edit: bool = False
     # Opt in only after implementing per-request noise and batched media output.
@@ -446,16 +448,8 @@ class BasePipeline(nn.Module):
             contextlib.nullcontext() if self._is_warmup else self._profiler.request_scope()
         )
         params = getattr(args[0], "params", None) if args else None
-        if isinstance(params, VisualGenParams):
-            self._select_kernels(
-                step=None,
-                inputs=frozenset(
-                    media
-                    for media in ("image", "video", "audio")
-                    if getattr(params, f"{media}_reference", None)
-                ),
-                outputs="image" if (params.num_frames or 1) == 1 else "video",
-            )
+        if self.kernel_overrides is not None and isinstance(params, VisualGenParams):
+            self._select_kernels(step=None, **self._request_kernel_facts(params))
         held = []
         if not capture:
             for runner in getattr(self, "_cuda_graph_runners", {}).values():
@@ -633,7 +627,6 @@ class BasePipeline(nn.Module):
             raise ValueError(
                 f"The kernel of a rule cannot run on each layer that the rule covers. {reasons}"
             )
-        # Each layer that a rule covers, with the kernel that it runs without the rules.
         self._kernel_layers = [
             (name, layer, layer.kernel) for name, layer in layers if kernels[name]
         ]
@@ -653,6 +646,33 @@ class BasePipeline(nn.Module):
             )
         )
         self._select_kernels()
+
+    @contextlib.contextmanager
+    def _default_kernels(self) -> Iterator[None]:
+        """Bind the kernel that each layer runs without the rules, for a check of that kernel."""
+        for _, layer, default in self._kernel_layers:
+            layer.bind_kernel(default)
+        try:
+            yield
+        finally:
+            self._select_kernels()
+
+    def _request_kernel_facts(self, params: VisualGenParams) -> Dict[str, Any]:
+        """Return ``inputs`` and ``outputs`` of ``KernelOverrides.get`` for a request."""
+        frames = params.num_frames
+        if frames is None:
+            frames = self.default_generation_params.get("num_frames")
+        # A pipeline that generates images and videos takes the output of a request from
+        # extra_params["output_type"]. Its default number of frames is the one of a video.
+        output_type = str((params.extra_params or {}).get("output_type")).lower()
+        return {
+            "inputs": frozenset(
+                media
+                for media in ("image", "video", "audio")
+                if getattr(params, f"{media}_reference", None)
+            ),
+            "outputs": "image" if output_type == "image" or (frames or 1) == 1 else "video",
+        }
 
     def _select_kernels(self, **facts: Any) -> None:
         """Bind the kernel that the rules of ``attention_config.overrides`` select on each layer.
@@ -1803,6 +1823,8 @@ class BasePipeline(nn.Module):
             try:
                 for facts in runs:
                     self._warmup_kernel_facts = facts
+                    # Some calls of a run come before its first step.
+                    self._select_kernels()
                     anchor = self._nccl_window_tensor_scope_anchor()
                     if anchor is None:
                         self._run_warmup(height, width, num_frames, steps)
@@ -1812,6 +1834,7 @@ class BasePipeline(nn.Module):
                     torch.cuda.synchronize()
             finally:
                 self._warmup_kernel_facts = None
+                self._select_kernels()
 
     def _run_warmup(self, height: int, width: int, num_frames: int, steps: int) -> None:
         """Run warmup for a single shape. Subclasses must override.
