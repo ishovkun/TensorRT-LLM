@@ -16,7 +16,8 @@
 
 import pytest
 
-from tensorrt_llm._torch.visual_gen.kernel_overrides import KernelOverrides, RuleKernel
+from tensorrt_llm._torch.visual_gen.kernel_override_binder import effective_attention_kernel
+from tensorrt_llm._torch.visual_gen.kernel_override_matcher import KernelOverrideMatcher, RuleKernel
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
     AttentionKernelConfig,
@@ -54,7 +55,7 @@ def _wan(layers=4, component="transformer"):
 
 def _overrides(rules, modules=None, **more):
     """Return the rules object. The object that it has for a kernel is the alias of the kernel."""
-    overrides = KernelOverrides({SECTION: _config(rules)})
+    overrides = KernelOverrideMatcher({SECTION: _config(rules)})
     names = {_kernel(alias): alias for alias in ALIASES}
     for module, kernels in overrides.kernels(modules or _wan(), SECTION, **more).items():
         for spec in kernels:
@@ -227,18 +228,22 @@ def test_rule_kernel_clears_only_axes_that_rule_specifies():
             "dense_layers": [0],
         },
     )
-    none_overridden = RuleKernel(
-        kernel, override_layers=False, override_steps=False
-    ).effective_kernel()
+    none_overridden = effective_attention_kernel(
+        RuleKernel(kernel, override_layers=False, override_steps=False)
+    )
     assert none_overridden == kernel
 
-    layers_only = RuleKernel(kernel, override_layers=True, override_steps=False).effective_kernel()
+    layers_only = effective_attention_kernel(
+        RuleKernel(kernel, override_layers=True, override_steps=False)
+    )
     assert layers_only.quant_attention_config.ignore == []
     assert layers_only.quant_attention_config.ignore_steps == [0]
     assert layers_only.sparse_attention_config.dense_layers is None
     assert layers_only.sparse_attention_config.disabled_until_timestep == 0.8
 
-    steps_only = RuleKernel(kernel, override_layers=False, override_steps=True).effective_kernel()
+    steps_only = effective_attention_kernel(
+        RuleKernel(kernel, override_layers=False, override_steps=True)
+    )
     assert steps_only.quant_attention_config.ignore == ["a"]
     assert steps_only.quant_attention_config.ignore_steps == []
     assert steps_only.sparse_attention_config.dense_layers == [0]
@@ -300,7 +305,7 @@ def test_last_rule_wins_and_nested_rule_inherits():
 
 def test_kernels_lists_the_kernels_of_each_module():
     rules = [{"layers": [1], "kernel": "sparse"}, {"layers": ["1-2"], "kernel": "sparse"}]
-    kernels = KernelOverrides({SECTION: _config(rules)}).kernels(_wan(), SECTION)
+    kernels = KernelOverrideMatcher({SECTION: _config(rules)}).kernels(_wan(), SECTION)
     expected = RuleKernel(_kernel("sparse"), override_layers=True, override_steps=False)
     assert kernels["transformer.blocks.0.attn1"] == {}
     assert kernels["transformer.blocks.1.attn1"] == {expected: f"{SECTION}.overrides[0]"}
@@ -314,7 +319,7 @@ def test_step_table_is_compact_for_large_step_bounds_and_rejects_unadded_kernel(
     assert set(_get(overrides, step=999999)) == {"default"}
     assert set(_get(overrides, step=1000000)) == {"sparse"}
 
-    unadded = KernelOverrides({SECTION: _config([{"layers": [1], "kernel": "sparse"}])})
+    unadded = KernelOverrideMatcher({SECTION: _config([{"layers": [1], "kernel": "sparse"}])})
     unadded.kernels(_wan(), SECTION)
     with pytest.raises(RuntimeError, match="was not added"):
         unadded.table(SECTION)
@@ -360,7 +365,7 @@ def test_kernels_refuses_a_rule_that_covers_no_module(rule, message):
 
 
 def test_add_and_get_refuse_a_kernel_without_a_rule_or_an_object():
-    overrides = KernelOverrides({SECTION: _config([{"layers": [1], "kernel": "sparse"}])})
+    overrides = KernelOverrideMatcher({SECTION: _config([{"layers": [1], "kernel": "sparse"}])})
     overrides.kernels(_wan(), SECTION)
     with pytest.raises(ValueError, match="No rule of attention_config.overrides selects"):
         overrides.add("transformer.blocks.1.attn1", _kernel("cudnn"), "cudnn", SECTION)

@@ -58,7 +58,7 @@ from .cuda_graph_runner import (
     SharedGraphPool,
     wrap_blocks_with_cuda_graphs,
 )
-from .kernel_overrides import KernelOverrides, warmup_scopes
+from .kernel_override_binder import KernelOverrideBinder, warmup_scopes
 from .mapping import _VisualGenAutotuneDist
 from .modules.vae.parallel_vae_interface import ParallelVAEFactory
 from .offloading import OffloadPipelineStage, PipelineOffloader, transformer_component_offload_name
@@ -355,7 +355,7 @@ class BasePipeline(nn.Module):
     Base class for diffusion pipelines.
     """
 
-    kernel_overrides: Optional[KernelOverrides] = None
+    kernel_overrides: Optional[KernelOverrideBinder] = None
 
     supports_image_edit: bool = False
     # Opt in only after implementing per-request noise and batched media output.
@@ -410,7 +410,7 @@ class BasePipeline(nn.Module):
 
         # Initialize transformer
         self._init_transformer_quant_paths()
-        self.kernel_overrides = KernelOverrides.from_pipeline(self)
+        self.kernel_overrides = KernelOverrideBinder.from_pipeline(self)
 
         self._install_nccl_window_tensor_scope_hooks()
 

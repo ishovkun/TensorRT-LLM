@@ -30,7 +30,10 @@ from tensorrt_llm._torch.visual_gen.attention.backends.sparse.vsa import (
 )
 from tensorrt_llm._torch.visual_gen.config import create_attention_metadata_state
 from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunner, CUDAGraphRunnerConfig
-from tensorrt_llm._torch.visual_gen.kernel_overrides import KernelOverrides, request_kernel_facts
+from tensorrt_llm._torch.visual_gen.kernel_override_binder import (
+    KernelOverrideBinder,
+    request_kernel_facts,
+)
 from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import Cosmos3VFMTransformer
 from tensorrt_llm._torch.visual_gen.models.flux.transformer_flux import FluxTransformer2DModel
 from tensorrt_llm._torch.visual_gen.models.hunyuan_video1_5.transformer_hunyuan_video1_5 import (
@@ -80,7 +83,7 @@ class _Parent:
         attention = next(iter(transformers.values())).model_config.attention
         self.pipeline_config = SimpleNamespace(attention=attention)
         vars(self).update(transformers)
-        self.kernel_overrides = KernelOverrides.from_pipeline(self)
+        self.kernel_overrides = KernelOverrideBinder.from_pipeline(self)
 
 
 def _layers(model) -> dict:
@@ -408,7 +411,7 @@ def _sim(monkeypatch, attention: AttentionConfig, cuda_graphs: bool = False):
     model = sim_tests.build_model("CUDNN")
     pipeline = sim_tests.make_sim_pipeline(model, cuda_graphs=cuda_graphs)
     pipeline.pipeline_config.attention = attention
-    pipeline.kernel_overrides = KernelOverrides.from_pipeline(pipeline)
+    pipeline.kernel_overrides = KernelOverrideBinder.from_pipeline(pipeline)
     pipeline._check_attention_backend()
     return model, pipeline
 

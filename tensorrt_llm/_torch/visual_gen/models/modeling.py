@@ -21,11 +21,12 @@ import torch.nn as nn
 
 from tensorrt_llm._torch.attention.backends.sparse.timestep_phase import graph_phase_for_timestep
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
-from tensorrt_llm._torch.visual_gen.kernel_overrides import (
+from tensorrt_llm._torch.visual_gen.kernel_override_binder import (
+    effective_attention_kernel,
     register_cuda_graph_key,
     rule_kernels,
-    rule_specs,
 )
+from tensorrt_llm._torch.visual_gen.kernel_override_matcher import rule_specs
 from tensorrt_llm._torch.visual_gen.token_order import require_native_token_order
 from tensorrt_llm.visual_gen.args import VCQuantAttentionConfig
 from tensorrt_llm.visual_gen.sparse_attention import BaseSparseAttentionConfig
@@ -136,7 +137,7 @@ class BaseDiffusionModel(nn.Module):
             )
 
         sparse_configs = [self.model_config.attention.sparse_attention_config] + [
-            spec.effective_kernel().sparse_attention_config
+            effective_attention_kernel(spec).sparse_attention_config
             for spec in rule_specs(self.model_config.attention)
             if not spec.override_steps
         ]

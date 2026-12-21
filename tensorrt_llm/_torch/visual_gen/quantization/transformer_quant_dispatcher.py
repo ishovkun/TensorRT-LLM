@@ -11,7 +11,7 @@ from torch import nn
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from ..config import DiffusionModelConfig, create_attention_metadata_state
-from ..kernel_overrides import rule_kernels
+from ..kernel_override_binder import rule_kernels
 
 
 @dataclass(frozen=True)

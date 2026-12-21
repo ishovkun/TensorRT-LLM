@@ -27,7 +27,8 @@ from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig,
 from ...modules.linear import Linear, TensorParallelMode, WeightMode, WeightsLoadingConfig
 from ...utils import Fp4QuantizedTensor
 from ..config import DiffusionModelConfig, create_attention_metadata_state
-from ..kernel_overrides import RuleKernel
+from ..kernel_override_binder import effective_attention_kernel
+from ..kernel_override_matcher import RuleKernel
 from ..modules.rms_norm import RMSNormTPAware
 from .backends.dense_fp8 import LOG2E, dense_fp8_serves
 from .backends.interface import AttentionBackend, AttentionTensorLayout
@@ -453,7 +454,9 @@ class Attention(nn.Module):
             raise NotImplementedError(
                 f"{type(self).__name__} does not yet support attention_config.overrides."
             )
-        effective = RuleKernel(attention_config, override_layers, override_steps).effective_kernel()
+        effective = effective_attention_kernel(
+            RuleKernel(attention_config, override_layers, override_steps)
+        )
         bound = {name: self.__dict__[name] for name in self._KERNEL_STATE}
         try:
             config = self._model_config.model_copy(update={"attention": effective})

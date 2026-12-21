@@ -31,7 +31,7 @@ from tensorrt_llm.logger import logger
 from ..nccl_window_graph import nccl_window_graph_capture
 from ..nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
 from ..utils import make_weak_ref
-from .kernel_overrides import register_cuda_graph_key
+from .kernel_override_binder import register_cuda_graph_key
 
 # Extra-key values the runner resolved host-side for the call it is currently
 # capturing. CUDA-graph capture forbids device-to-host syncs, so anything a
