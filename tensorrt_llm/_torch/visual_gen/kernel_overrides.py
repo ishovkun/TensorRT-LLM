@@ -261,19 +261,29 @@ class KernelOverrides:
             module: A module name of the ``kernels`` call.
             section: Name of the config section.
             default: The return value when no rule applies.
-            step: Number of the denoising step, or None outside the steps.
+            step: Number of the denoising step, from 0, or None outside the steps.
             inputs: Media types that the request has as references.
             outputs: Output of the request: ``image`` or ``video``.
         """
-        kind = (section, inputs, outputs)
-        table = self._tables.get(kind) or self._table(*kind)
-        row = table[-1 if step is None else min(step, self._changes[-1])]
+        row = step_row(self.table(section, inputs=inputs, outputs=outputs), step)
         selected = row.get(module, default)
         if selected is _NOT_ADDED:
             raise RuntimeError(
                 f"A rule of {section}.overrides selects a kernel on {module} that was not added."
             )
         return selected
+
+    def table(
+        self, section: str, *, inputs: frozenset = frozenset(), outputs: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Return the step table of ``section`` for the requests with ``inputs`` and ``outputs``.
+
+        ``step_row`` gives the row of a step. A row has the added object of each module on
+        which a rule applies. Steps with the same objects have the same row object. The
+        object keeps one table for each kind of request.
+        """
+        kind = (section, inputs, outputs)
+        return self._tables.get(kind) or self._table(*kind)
 
     def warmup_facts(self, outputs: str) -> List[Dict[str, Any]]:
         """Return the arguments of ``get`` for each set of kernels that the rules can select.
@@ -298,6 +308,16 @@ class KernelOverrides:
         return list(facts.values())
 
 
+def step_row(table: List[Dict[str, Any]], step: Optional[int]) -> Dict[str, Any]:
+    """Return the row of ``KernelOverrides.table`` for a denoising step, or for None."""
+    if step is None:
+        return table[-1]
+    if step < 0:
+        raise ValueError(f"The denoising step {step} is negative.")
+    # The last row is for no step. A step after the last change has the row of that change.
+    return table[min(step, len(table) - 2)]
+
+
 def rule_kernels(section: Any) -> List[Any]:
     """Return the kernel of each rule in the ``overrides`` list of ``section``.
 
@@ -313,11 +333,10 @@ def register_cuda_graph_key(model: Any, runner: Any) -> None:
     """Give each set of kernels that the layers of ``model`` run its own CUDA graphs.
 
     ``model`` is the owner of the function that ``runner`` wraps. The call does nothing for an
-    owner without layers that a kernel rule covers.
+    owner without layers that a kernel rule covers. The pipeline keeps the key part in
+    ``model.kernel_override_key``.
     """
-    layers = getattr(model, "kernel_override_layers", None)
-    if layers:
+    if getattr(model, "kernel_override_layers", None):
         runner.register_extra_key_fn(
-            "kernel_overrides",
-            lambda *args, **kwargs: tuple(id(layer.kernel) for layer in layers),
+            "kernel_overrides", lambda *args, **kwargs: model.kernel_override_key
         )

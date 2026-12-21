@@ -204,6 +204,8 @@ def test_step_ranges_select_each_step_and_the_steps_after_the_last_range():
     }
     closed = _overrides([{"steps": ["2-3"], "kernel": "cudnn"}])
     assert set(_get(closed, step=1000)) == {"default"}
+    with pytest.raises(ValueError, match="step -1 is negative"):
+        _get(closed, step=-1)
 
 
 def test_last_rule_wins_and_nested_rule_inherits():

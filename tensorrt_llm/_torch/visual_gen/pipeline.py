@@ -58,7 +58,7 @@ from .cuda_graph_runner import (
     SharedGraphPool,
     wrap_blocks_with_cuda_graphs,
 )
-from .kernel_overrides import KernelOverrides
+from .kernel_overrides import KernelOverrides, step_row
 from .mapping import _VisualGenAutotuneDist
 from .modules.vae.parallel_vae_interface import ParallelVAEFactory
 from .offloading import OffloadPipelineStage, PipelineOffloader, transformer_component_offload_name
@@ -357,12 +357,11 @@ class BasePipeline(nn.Module):
 
     # The rules of ``attention_config.overrides``; None without them.
     kernel_overrides: Optional[KernelOverrides] = None
-    # The step and the request that the rules match.
-    _kernel_facts: Dict[str, Any] = {"step": None, "inputs": frozenset(), "outputs": "image"}
-    # The step and the request of a warmup run. They replace _kernel_facts in that run.
+    # The step table of the rules for the current request, and its row that the layers run.
+    _kernel_table: Optional[List[Dict[str, Any]]] = None
+    _kernel_row: Optional[Dict[str, Any]] = None
+    # The step and the request of a warmup run. They replace the ones of the calls in that run.
     _warmup_kernel_facts: Optional[Dict[str, Any]] = None
-    # Each layer that a rule covers: its name, the layer, and its kernel without the rules.
-    _kernel_layers: Iterable[Tuple[str, Any, Any]] = ()
 
     supports_image_edit: bool = False
     # Opt in only after implementing per-request noise and batched media output.
@@ -627,6 +626,7 @@ class BasePipeline(nn.Module):
             raise ValueError(
                 f"The kernel of a rule cannot run on each layer that the rule covers. {reasons}"
             )
+        # Each layer that a rule covers, with the kernel that it runs without the rules.
         self._kernel_layers = [
             (name, layer, layer.kernel) for name, layer in layers if kernels[name]
         ]
@@ -645,17 +645,7 @@ class BasePipeline(nn.Module):
                 f"the kernel of {where} on {count} layers" for where, count in built_on.items()
             )
         )
-        self._select_kernels()
-
-    @contextlib.contextmanager
-    def _default_kernels(self) -> Iterator[None]:
-        """Bind the kernel that each layer runs without the rules, for a check of that kernel."""
-        for _, layer, default in self._kernel_layers:
-            layer.bind_kernel(default)
-        try:
-            yield
-        finally:
-            self._select_kernels()
+        self._select_kernels(inputs=frozenset(), outputs="image")
 
     def _request_kernel_facts(self, params: VisualGenParams) -> Dict[str, Any]:
         """Return ``inputs`` and ``outputs`` of ``KernelOverrides.get`` for a request."""
@@ -674,19 +664,41 @@ class BasePipeline(nn.Module):
             "outputs": "image" if output_type == "image" or (frames or 1) == 1 else "video",
         }
 
-    def _select_kernels(self, **facts: Any) -> None:
+    def _select_kernels(self, step: Optional[int] = None, **request: Any) -> None:
         """Bind the kernel that the rules of ``attention_config.overrides`` select on each layer.
 
+        A call does no work on the layers when the step has the kernels of the last call.
+
         Args:
-            **facts: The changes of the step and of the request: ``step``, ``inputs`` and
-                ``outputs`` of ``KernelOverrides.get``.
+            step: Number of the denoising step, or None outside the steps.
+            **request: ``inputs`` and ``outputs`` of ``KernelOverrides.table``, at the start
+                of a request. The steps of the request use its table.
         """
-        if self.kernel_overrides is None:
+        overrides = self.kernel_overrides
+        if overrides is None:
             return
-        self._kernel_facts = {**self._kernel_facts, **facts}
-        facts = self._warmup_kernel_facts or self._kernel_facts
+        if request:
+            self._kernel_table = overrides.table("attention_config", **request)
+        table, forced = self._kernel_table, self._warmup_kernel_facts
+        if forced is not None:
+            step = forced["step"]
+            table = overrides.table(
+                "attention_config", inputs=forced["inputs"], outputs=forced["outputs"]
+            )
+        row = step_row(table, step)
+        if row is self._kernel_row:
+            return
+        self._kernel_row = row
         for name, layer, default in self._kernel_layers:
-            layer.bind_kernel(self.kernel_overrides.get(name, "attention_config", default, **facts))
+            layer.bind_kernel(row.get(name, default))
+        # The CUDA graphs of a transformer have the kernels of its layers in their key.
+        for component in self.transformer_components:
+            model = getattr(self, component)
+            # A compiled transformer reads the attributes of the module that it wraps.
+            model = getattr(model, "_orig_mod", model)
+            model.kernel_override_key = tuple(
+                id(layer.kernel) for layer in model.kernel_override_layers
+            )
 
     def _init_transformer_quant_paths(self) -> None:
         """Build a second native Transformer only for Linear step exclusions."""

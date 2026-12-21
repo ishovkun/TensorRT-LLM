@@ -25,7 +25,11 @@ import torch.nn as nn
 from tensorrt_llm._torch.visual_gen.attention.attention import Attention, QKVMode
 from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl import fmha
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig, DiffusionPipelineConfig
-from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunner, CUDAGraphRunnerConfig
+from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+    CUDAGraphRunner,
+    CUDAGraphRunnerConfig,
+    wrap_blocks_with_cuda_graphs,
+)
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
 from tensorrt_llm.visual_gen.args import AttentionConfig
@@ -109,7 +113,7 @@ def _kernels(pipeline) -> list:
 
 def _run(pipeline, call=None) -> list:
     """Return the output of each denoising step."""
-    call = call or pipeline.transformer
+    call = pipeline.transformer if call is None else call
     inputs = torch.randn(
         1, TOKENS, HIDDEN, generator=torch.Generator().manual_seed(1), dtype=torch.bfloat16
     ).cuda()
@@ -133,9 +137,32 @@ RULES = {
 BY_HAND = [{}, {}, {1: QUANT, 2: QUANT}, {1: QUANT}]
 
 
-def _compile_blocks(pipeline) -> None:
-    for index, block in enumerate(pipeline.transformer.blocks):
-        pipeline.transformer.blocks[index] = torch.compile(block)
+MODES = [
+    "eager",
+    "compiled_blocks",
+    "compiled_model",
+    "cuda_graph",
+    "compiled_blocks+cuda_graph",
+    "block_cuda_graphs",
+]
+
+
+def _prepare(pipeline, mode: str):
+    """Put the transformer in ``mode``. Return the forward call and the CUDA graph runners."""
+    transformer = pipeline.transformer
+    if "compiled_blocks" in mode:
+        for index, block in enumerate(transformer.blocks):
+            transformer.blocks[index] = torch.compile(block)
+    if mode == "compiled_model":
+        return torch.compile(transformer), []
+    if mode == "block_cuda_graphs":
+        return transformer, list(wrap_blocks_with_cuda_graphs(transformer, ["blocks"]).values())
+    if "cuda_graph" in mode:
+        # The whole forward under one runner, as the pipeline does.
+        runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+        transformer.forward = runner.wrap(transformer.forward)
+        return transformer, [runner]
+    return transformer, []
 
 
 @functools.cache
@@ -144,17 +171,9 @@ def _references(compiled: bool) -> list:
     outputs = []
     for step, by_hand in enumerate(BY_HAND):
         pipeline = _pipeline({"backend": "CUDNN"}, by_hand=by_hand)
-        if compiled:
-            _compile_blocks(pipeline)
-        outputs.append(_run(pipeline)[step])
+        call, _ = _prepare(pipeline, "compiled_blocks" if compiled else "eager")
+        outputs.append(_run(pipeline, call)[step])
     return outputs
-
-
-def _graph_forward(pipeline) -> CUDAGraphRunner:
-    """Run the transformer under CUDA graphs, as the pipeline does."""
-    runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
-    pipeline.transformer.forward = runner.wrap(pipeline.transformer.forward)
-    return runner
 
 
 class _Recompiles(logging.Handler):
@@ -166,16 +185,13 @@ class _Recompiles(logging.Handler):
         self.count += record.getMessage().lower().startswith("recompiling function")
 
 
-@pytest.mark.parametrize("mode", ["eager", "compiled", "cuda_graph"])
+@pytest.mark.parametrize("mode", MODES)
 def test_each_step_and_layer_runs_the_kernel_of_its_rule(mode):
-    references = _references(mode == "compiled")
+    references = _references("compiled" in mode)
     assert not torch.equal(references[2], references[0])
     pipeline = _pipeline(RULES)
-    call, runner, recompiles = pipeline.transformer, None, _Recompiles()
-    if mode == "compiled":
-        _compile_blocks(pipeline)
-    if mode == "cuda_graph":
-        runner = _graph_forward(pipeline)
+    call, runners = _prepare(pipeline, mode)
+    recompiles = _Recompiles()
     try:
         for run in range(3):
             if run == 1:
@@ -186,12 +202,13 @@ def test_each_step_and_layer_runs_the_kernel_of_its_rule(mode):
             for step in range(STEPS):
                 assert torch.equal(outputs[step], references[step]), f"run {run}, step {step}"
         assert recompiles.count == 0
-        if mode == "cuda_graph":
-            assert len(runner.graphs) == len({str(by_hand) for by_hand in BY_HAND})
+        # One graph for each set of kernels, and no capture after the first run.
+        sets = len({str(by_hand) for by_hand in BY_HAND})
+        assert all(len(runner.graphs) == sets for runner in runners)
     finally:
         logging.getLogger("torch._dynamo.guards").removeHandler(recompiles)
         torch._logging.set_logs()
-        if runner is not None:
+        for runner in runners:
             runner.clear()
 
 

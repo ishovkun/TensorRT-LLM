@@ -865,16 +865,18 @@ class Cosmos3CrossAttention(Attention):
                 key=(type(self).__name__, original_backend, resolved_backend),
             )
         super()._init_kernel(config, by_rule)
-        if is_sim and by_rule:
-            # The default kernel gets these two checks from the Sim pipeline. That module
-            # imports this one.
+        if is_sim and (by_rule or getattr(config.attention, "overrides", None)):
+            # Without rules, the Sim pipeline does these two checks on the kernel of one layer.
+            # With rules, the layers can run different kernels, so each layer checks each of
+            # its kernels. The module of the Sim pipeline imports this one.
             from .pipeline_sim import KV_TOKENS_PER_PAGE
 
+            kernel = "the kernel" if by_rule else "the default kernel of attention_config"
             if not self.attn.support_kv_cache():
-                raise ValueError("the kernel does not attend over the K/V cache of Cosmos3 Sim")
+                raise ValueError(f"{kernel} does not attend over the K/V cache of Cosmos3 Sim")
             if not self.attn.support_kv_cache_page_size(KV_TOKENS_PER_PAGE, self.dtype):
                 raise ValueError(
-                    f"the kernel has no {KV_TOKENS_PER_PAGE}-token K/V pages of {self.dtype} on "
+                    f"{kernel} has no {KV_TOKENS_PER_PAGE}-token K/V pages of {self.dtype} on "
                     "this GPU"
                 )
         # trtllm-gen serves this attention on the causal path only.

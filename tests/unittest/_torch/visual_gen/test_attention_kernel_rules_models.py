@@ -75,12 +75,11 @@ class _Parent:
     """The kernel rules of the parent pipeline, on transformers without a pipeline."""
 
     kernel_overrides = None
-    _kernel_facts = BasePipeline._kernel_facts
+    _kernel_table = None
+    _kernel_row = None
     _warmup_kernel_facts = None
-    _kernel_layers = ()
     _init_kernel_overrides = BasePipeline._init_kernel_overrides
     _select_kernels = BasePipeline._select_kernels
-    _default_kernels = BasePipeline._default_kernels
     _run_fixed_warmup_pass = BasePipeline._run_fixed_warmup_pass
 
     def _nccl_window_tensor_scope_anchor(self):
@@ -216,6 +215,37 @@ def test_warmup_run_binds_its_kernels_before_its_first_call():
     assert quantized == [False, True]
     # After the runs, the layer has the kernel of the last request again.
     assert attention._attn.quant_attention_config is None
+
+
+def test_step_with_the_kernels_of_the_last_call_does_no_work_on_the_layers(monkeypatch):
+    rule = {"modules": "blocks.*.attn1", "steps": ["2-"], "kernel": "quant"}
+    model = _wan(_attention(backend="CUDNN", overrides=[rule]), layers=1)
+    rules = _Parent(transformer=model)
+    attention = model.blocks[0].attn1
+    binds = []
+    bind = attention.bind_kernel
+    monkeypatch.setattr(attention, "bind_kernel", lambda kernel: (binds.append(1), bind(kernel)))
+
+    def quantized(step):
+        rules._select_kernels(step=step)
+        return attention._attn.quant_attention_config is not None
+
+    # Two denoising loops of one request. The second loop continues the step numbers.
+    steps = [0, 1, 2, 3, None, 4, 5, None]
+    assert [quantized(step) for step in steps] == [
+        False,
+        False,
+        True,
+        True,
+        False,
+        True,
+        True,
+        False,
+    ]
+    # The layers get a kernel only when the kernels change.
+    assert len(binds) == 4
+    with pytest.raises(ValueError, match="negative"):
+        rules._select_kernels(step=-1)
 
 
 def test_rule_with_vc_attention_adds_its_phase_to_the_graph_key():
@@ -390,14 +420,14 @@ def test_cosmos3_refuses(rule, message):
 # ---- Cosmos3 Sim --------------------------------------------------------------------------
 
 
-def _sim(monkeypatch, attention: AttentionConfig):
+def _sim(monkeypatch, attention: AttentionConfig, cuda_graphs: bool = False):
     """The tiny Sim transformer of the Sim tests with ``attention``, and its pipeline."""
     model_config = sim_tests._model_config("CUDNN")
     model_config.attention = attention
     model_config.attention_metadata_state = create_attention_metadata_state()
     monkeypatch.setattr(sim_tests, "_model_config", lambda backend: model_config)
     model = sim_tests.build_model("CUDNN")
-    pipeline = sim_tests.make_sim_pipeline(model)
+    pipeline = sim_tests.make_sim_pipeline(model, cuda_graphs=cuda_graphs)
     pipeline.pipeline_config.attention = attention
     pipeline._init_kernel_overrides()
     return model, pipeline
@@ -427,21 +457,32 @@ def test_sim_rule_selects_the_kernel_of_each_step(monkeypatch):
     assert "kernel_overrides" in runner._extra_key_fns
 
 
+def test_sim_rule_under_cuda_graphs_gives_the_output_of_eager_mode(monkeypatch):
+    rule = {"modules": "gen_layers", "steps": ["2-"], "kernel": "cudnn"}
+    attention = _attention(backend="TRTLLM", overrides=[rule])
+    model, pipeline = _sim(monkeypatch, attention)
+    eager, _, _ = sim_tests.rollout(model, 9, seed=11, pipe=pipeline)
+    model, pipeline = _sim(monkeypatch, attention, cuda_graphs=True)
+    # The first request captures the graphs of each set of kernels. The second replays them.
+    for request in range(2):
+        graphed, _, _ = sim_tests.rollout(model, 9, seed=11, pipe=pipeline)
+        torch.cuda.synchronize()
+        sim_tests.assert_same_model_output(graphed, eager, label=f"request {request}")
+    assert pipeline._cuda_graph_runners
+
+
 def test_sim_refuses_a_kernel_without_the_kv_cache(monkeypatch):
     rule = {"modules": "gen_layers", "kernel": "vanilla"}
     with pytest.raises(ValueError, match="does not attend over the K/V cache"):
         _sim(monkeypatch, _attention(backend="TRTLLM", overrides=[rule]))
 
 
-def test_sim_checks_the_default_kernel_of_a_layer_with_a_rule(monkeypatch):
+def test_sim_with_a_rule_checks_the_default_kernel_of_each_layer(monkeypatch):
+    # The check of the Sim pipeline reads the kernel of layer 0, which the rule selects.
     rule = {"modules": "gen_layers", "layers": [0], "kernel": "cudnn"}
-    model, pipeline = _sim(monkeypatch, _attention(backend="VANILLA", overrides=[rule]))
-    attention = model.gen_layers[0].cross_attention
-    assert attention.attn_backend == "CUDNN"
-    with pytest.raises(ValueError, match="the VANILLA backend does not"):
-        with pipeline._default_kernels():
-            pipeline._check_attention_backend()
-    assert attention.attn_backend == "CUDNN"
+    message = "the default kernel of attention_config does not attend over the K/V cache"
+    with pytest.raises(ValueError, match=message):
+        _sim(monkeypatch, _attention(backend="VANILLA", overrides=[rule]))
 
 
 # ---- HunyuanVideo 1.5, FLUX.1, LTX-2 and Qwen-Image: the transformer only ------------------
