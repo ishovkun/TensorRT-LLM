@@ -16,6 +16,7 @@
 
 import itertools
 import re
+from bisect import bisect_right
 from dataclasses import dataclass, field, replace
 from typing import Any, Collection, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
@@ -33,6 +34,44 @@ def _in_ranges(value: Optional[int], ranges: Sequence[IntRange]) -> bool:
     )
 
 
+class RuleKernel(NamedTuple):
+    """A rule's kernel paired with the axes where the rule overrides pre-existing settings."""
+
+    kernel: Any
+    override_layers: bool = False
+    override_steps: bool = False
+
+    def effective_kernel(self) -> Any:
+        """Return ``kernel`` with overridden layer or step exclusions cleared."""
+        kernel = self.kernel
+        quant = getattr(kernel, "quant_attention_config", None)
+        sparse = getattr(kernel, "sparse_attention_config", None)
+        updates: Dict[str, Any] = {}
+        if quant is not None:
+            q_updates: Dict[str, Any] = {}
+            if self.override_layers and getattr(quant, "ignore", None):
+                q_updates["ignore"] = []
+            if self.override_steps and getattr(quant, "ignore_steps", None):
+                q_updates["ignore_steps"] = []
+            if q_updates:
+                updates["quant_attention_config"] = quant.model_copy(update=q_updates)
+        if sparse is not None:
+            s_updates: Dict[str, Any] = {}
+            if self.override_layers and getattr(sparse, "dense_layers", None) is not None:
+                s_updates["dense_layers"] = None
+            if self.override_steps and getattr(sparse, "disabled_until_timestep", None) is not None:
+                s_updates["disabled_until_timestep"] = None
+            if s_updates:
+                updates["sparse_attention_config"] = sparse.model_copy(update=s_updates)
+        return kernel.model_copy(update=updates) if updates else kernel
+
+
+class _StepTable(NamedTuple):
+    changes: Tuple[int, ...]
+    rows: Tuple[Dict[str, Any], ...]
+    outside: Dict[str, Any]
+
+
 @dataclass
 class _Rule:
     """A rule with the conditions of the rules above it."""
@@ -46,6 +85,14 @@ class _Rule:
     outputs: Optional[str] = None
     # The object that the caller added for the kernel, on each module that the rule covers.
     added: Dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def spec(self) -> RuleKernel:
+        return RuleKernel(
+            self.kernel,
+            override_layers=self.modules is not None or self.layers is not None,
+            override_steps=self.steps is not None,
+        )
 
     def nested(self, rule: Any, where: str) -> "_Rule":
         changes: Dict[str, Any] = {"where": where, "kernel": rule.kernel, "added": {}}
@@ -66,6 +113,16 @@ class _Rule:
             and self.inputs <= inputs
             and self.outputs in (None, outputs)
         )
+
+
+def _flatten_rules(rules: Sequence[Any], above: _Rule, where: str) -> List[_Rule]:
+    flat = []
+    for index, rule in enumerate(rules):
+        here = above.nested(rule, f"{where}[{index}]")
+        if rule.kernel is not None:
+            flat.append(here)
+        flat.extend(_flatten_rules(rule.overrides, here, f"{here.where}.overrides"))
+    return flat
 
 
 class _Module(NamedTuple):
@@ -94,7 +151,7 @@ class KernelOverrides:
                 A section has an ``overrides`` list of rules.
         """
         self._rules = {
-            name: self._flatten(section.overrides, _Rule("", None), "overrides")
+            name: _flatten_rules(section.overrides, _Rule("", None), "overrides")
             for name, section in sections.items()
         }
         # Step 0, and each step at which a step range of a rule starts or has ended. The rules
@@ -106,21 +163,10 @@ class KernelOverrides:
             for bounds in rule.steps or ()
         ]
         ends = (high + 1 for _, high in steps if high is not None)
-        self._changes = sorted({0, *(low for low, _ in steps), *ends})
+        self._changes = tuple(sorted({0, *(low for low, _ in steps), *ends}))
         # Rows by the objects in them, so that rows with the same objects are one row.
         self._rows: Dict[frozenset, Dict[str, Any]] = {}
-        # For each section and kind of request, the row of each step up to the last change, then
-        # the row of a call outside the steps. A later step uses the row of the last change.
-        self._tables: Dict[tuple, List[Dict[str, Any]]] = {}
-
-    def _flatten(self, rules: Sequence[Any], above: _Rule, where: str) -> List[_Rule]:
-        flat = []
-        for index, rule in enumerate(rules):
-            here = above.nested(rule, f"{where}[{index}]")
-            if rule.kernel is not None:
-                flat.append(here)
-            flat.extend(self._flatten(rule.overrides, here, f"{here.where}.overrides"))
-        return flat
+        self._tables: Dict[tuple, _StepTable] = {}
 
     def _row(
         self, section: str, step: Optional[int], inputs: frozenset, outputs: Optional[str]
@@ -135,15 +181,16 @@ class KernelOverrides:
             frozenset((name, id(added)) for name, added in row.items()), row
         )
 
-    def _table(
-        self, section: str, inputs: frozenset, outputs: Optional[str]
-    ) -> List[Dict[str, Any]]:
-        """Build the table of ``section`` for the requests with ``inputs`` and ``outputs``."""
-        table: List[Dict[str, Any]] = []
-        for start, end in itertools.pairwise((*self._changes, self._changes[-1] + 1)):
-            table += [self._row(section, start, inputs, outputs)] * (end - start)
-        table.append(self._row(section, None, inputs, outputs))
-        self._tables[section, inputs, outputs] = table
+    def _raw_table(self, section: str, inputs: frozenset, outputs: Optional[str]) -> _StepTable:
+        kind = (section, inputs, outputs)
+        table = self._tables.get(kind)
+        if table is None:
+            table = _StepTable(
+                changes=self._changes,
+                rows=tuple(self._row(section, step, inputs, outputs) for step in self._changes),
+                outside=self._row(section, None, inputs, outputs),
+            )
+            self._tables[kind] = table
         return table
 
     @staticmethod
@@ -163,7 +210,7 @@ class KernelOverrides:
 
     def kernels(
         self, modules: Sequence[str], section: str, without_steps: Collection[str] = ()
-    ) -> Dict[str, Dict[Any, str]]:
+    ) -> Dict[str, Dict[RuleKernel, str]]:
         """Return the kernels that the rules of ``section`` can select on each module.
 
         The call checks the rules against the modules and indexes them for ``get``.
@@ -176,8 +223,8 @@ class KernelOverrides:
                 with ``steps`` does not cover them.
 
         Returns:
-            For each module, its kernels in the order of the rules. The value of a kernel is
-            the place of the first rule that names it.
+            For each module, its ``RuleKernel`` entries in the order of the rules. The value of
+            an entry is the place of the first rule that names it.
 
         Raises:
             ValueError: A rule covers no module, or it has no ``modules`` and the modules are
@@ -185,7 +232,7 @@ class KernelOverrides:
         """
         named = [self._module(name) for name in modules]
         block_lists = sorted({module.block_list for module in named})
-        kernels: Dict[str, Dict[Any, str]] = {module.name: {} for module in named}
+        kernels: Dict[str, Dict[RuleKernel, str]] = {module.name: {} for module in named}
         for rule in self._rules[section]:
             where = f"{section}.{rule.where}"
             if rule.modules is None and len(block_lists) > 1:
@@ -216,8 +263,9 @@ class KernelOverrides:
                 )
                 covered = [module for module in covered if module.name not in without_steps]
             rule.added = {module.name: _NOT_ADDED for module in covered}
+            spec = rule.spec
             for module in covered:
-                kernels[module.name].setdefault(rule.kernel, where)
+                kernels[module.name].setdefault(spec, where)
         self._rows.clear()
         self._tables.clear()
         return kernels
@@ -227,7 +275,7 @@ class KernelOverrides:
 
         Args:
             module: A module name of the ``kernels`` call.
-            kernel: A kernel that ``kernels`` lists for the module.
+            kernel: A ``RuleKernel`` (or raw kernel config) that ``kernels`` lists for the module.
             added: The object of the caller for this kernel. The caller defines its meaning.
             section: Name of the config section.
 
@@ -235,7 +283,10 @@ class KernelOverrides:
             ValueError: No rule selects ``kernel`` on ``module``.
         """
         covering = [
-            rule for rule in self._rules[section] if module in rule.added and rule.kernel == kernel
+            rule
+            for rule in self._rules[section]
+            if module in rule.added
+            and (rule.spec == kernel if isinstance(kernel, RuleKernel) else rule.kernel == kernel)
         ]
         if not covering:
             raise ValueError(f"No rule of {section}.overrides selects this kernel on {module}.")
@@ -244,6 +295,15 @@ class KernelOverrides:
         # The tables hold the added objects.
         self._rows.clear()
         self._tables.clear()
+
+    def added_for(self, module: str, section: str) -> List[Any]:
+        """Return all added objects registered on ``module`` in ``section``."""
+        seen: Dict[int, Any] = {}
+        for rule in self._rules[section]:
+            added = rule.added.get(module, _NOT_ADDED)
+            if added is not _NOT_ADDED:
+                seen.setdefault(id(added), added)
+        return list(seen.values())
 
     def get(
         self,
@@ -255,17 +315,8 @@ class KernelOverrides:
         inputs: frozenset = frozenset(),
         outputs: Optional[str] = None,
     ) -> Any:
-        """Return the object that the caller added for the kernel that the rules select.
-
-        Args:
-            module: A module name of the ``kernels`` call.
-            section: Name of the config section.
-            default: The return value when no rule applies.
-            step: Number of the denoising step, from 0, or None outside the steps.
-            inputs: Media types that the request has as references.
-            outputs: Output of the request: ``image`` or ``video``.
-        """
-        row = step_row(self.table(section, inputs=inputs, outputs=outputs), step)
+        """Return the object that the caller added for the kernel that the rules select."""
+        row = step_row(self._raw_table(section, inputs, outputs), step)
         selected = row.get(module, default)
         if selected is _NOT_ADDED:
             raise RuntimeError(
@@ -275,25 +326,20 @@ class KernelOverrides:
 
     def table(
         self, section: str, *, inputs: frozenset = frozenset(), outputs: Optional[str] = None
-    ) -> List[Dict[str, Any]]:
-        """Return the step table of ``section`` for the requests with ``inputs`` and ``outputs``.
-
-        ``step_row`` gives the row of a step. A row has the added object of each module on
-        which a rule applies. Steps with the same objects have the same row object. The
-        object keeps one table for each kind of request.
-        """
-        kind = (section, inputs, outputs)
-        return self._tables.get(kind) or self._table(*kind)
+    ) -> _StepTable:
+        """Return the step table of ``section`` for the requests with ``inputs`` and ``outputs``."""
+        table = self._raw_table(section, inputs, outputs)
+        for row in (*table.rows, table.outside):
+            for name, added in row.items():
+                if added is _NOT_ADDED:
+                    raise RuntimeError(
+                        f"A rule of {section}.overrides selects a kernel on {name} that was not "
+                        "added."
+                    )
+        return table
 
     def warmup_facts(self, outputs: str) -> List[Dict[str, Any]]:
-        """Return the arguments of ``get`` for each set of kernels that the rules can select.
-
-        A warmup run for each entry runs each kernel that a request with ``outputs`` can use.
-        The run gives the entry to each ``get`` call, in place of its own step and inputs.
-
-        Args:
-            outputs: Output of the warmup request: ``image`` or ``video``.
-        """
+        """Return the arguments of ``get`` for each set of kernels that the rules can select."""
         media = sorted(
             {medium for rules in self._rules.values() for rule in rules for medium in rule.inputs}
         )
@@ -302,40 +348,35 @@ class KernelOverrides:
         )
         facts: Dict[tuple, Dict[str, Any]] = {}
         for inputs, step in itertools.product(map(frozenset, subsets), (None, *self._changes)):
-            # Rows with the same objects are one row, so the rows identify the set of kernels.
             rows = tuple(id(self._row(section, step, inputs, outputs)) for section in self._rules)
             facts.setdefault(rows, {"step": step, "inputs": inputs, "outputs": outputs})
         return list(facts.values())
 
 
-def step_row(table: List[Dict[str, Any]], step: Optional[int]) -> Dict[str, Any]:
+def step_row(table: _StepTable, step: Optional[int]) -> Dict[str, Any]:
     """Return the row of ``KernelOverrides.table`` for a denoising step, or for None."""
     if step is None:
-        return table[-1]
+        return table.outside
     if step < 0:
         raise ValueError(f"The denoising step {step} is negative.")
-    # The last row is for no step. A step after the last change has the row of that change.
-    return table[min(step, len(table) - 2)]
+    return table.rows[bisect_right(table.changes, step) - 1]
+
+
+def rule_specs(section: Any) -> List[RuleKernel]:
+    """Return the ``RuleKernel`` of each rule in the ``overrides`` list of ``section``."""
+    overrides = getattr(section, "overrides", None)
+    if not overrides:
+        return []
+    return [rule.spec for rule in _flatten_rules(overrides, _Rule("", None), "overrides")]
 
 
 def rule_kernels(section: Any) -> List[Any]:
-    """Return the kernel of each rule in the ``overrides`` list of ``section``.
-
-    The list has the kernels of the nested rules. It does not have the default kernel.
-    """
-    rules = list(getattr(section, "overrides", None) or ())
-    for rule in rules:
-        rules.extend(rule.overrides)
-    return [rule.kernel for rule in rules if rule.kernel is not None]
+    """Return the effective kernel of each rule in the ``overrides`` list of ``section``."""
+    return [spec.effective_kernel() for spec in rule_specs(section)]
 
 
 def register_cuda_graph_key(model: Any, runner: Any) -> None:
-    """Give each set of kernels that the layers of ``model`` run its own CUDA graphs.
-
-    ``model`` is the owner of the function that ``runner`` wraps. The call does nothing for an
-    owner without layers that a kernel rule covers. The pipeline keeps the key part in
-    ``model.kernel_override_key``.
-    """
+    """Give each set of kernels that the layers of ``model`` run its own CUDA graphs."""
     if getattr(model, "kernel_override_layers", None):
         runner.register_extra_key_fn(
             "kernel_overrides", lambda *args, **kwargs: model.kernel_override_key

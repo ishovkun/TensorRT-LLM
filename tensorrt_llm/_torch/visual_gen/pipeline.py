@@ -589,33 +589,44 @@ class BasePipeline(nn.Module):
             return
         section = "attention_config"
         overrides = KernelOverrides({section: attention})
-        layers = [
-            (f"{component}.{name}", module)
-            for component in self.transformer_components
-            for name, module in getattr(self, component).named_modules()
-            if hasattr(module, "build_kernel") and hasattr(module, "bind_kernel")
-        ]
-        if not layers:
+        by_name: Dict[str, List[Any]] = {}
+        for component in self.transformer_components:
+            for _, model in BasePipeline.transformer_quant_models(self, component):
+                for mod_name, module in model.named_modules():
+                    if hasattr(module, "build_kernel") and hasattr(module, "bind_kernel"):
+                        by_name.setdefault(f"{component}.{mod_name}", []).append(module)
+        if not by_name:
             raise ValueError(
                 "attention_config.overrides is set, but the model has no attention layer that "
                 "takes kernel rules."
             )
         kernels = overrides.kernels(
-            [name for name, _ in layers],
+            list(by_name),
             section,
             without_steps=[
-                name for name, layer in layers if getattr(layer, "runs_once_per_request", False)
+                name
+                for name, variants in by_name.items()
+                if getattr(variants[0], "runs_once_per_request", False)
             ],
         )
         refused: Dict[Tuple[str, str], List[str]] = {}
-        for name, layer in layers:
-            for kernel, where in kernels[name].items():
-                try:
-                    built = layer.build_kernel(kernel)
-                except (ValueError, NotImplementedError) as error:
-                    refused.setdefault((where, str(error)), []).append(name)
-                    continue
-                overrides.add(name, kernel, built, section)
+        for name, variants in by_name.items():
+            for spec, where in kernels[name].items():
+                built_variants = []
+                for layer in variants:
+                    try:
+                        built_variants.append(
+                            layer.build_kernel(
+                                spec.kernel,
+                                override_layers=spec.override_layers,
+                                override_steps=spec.override_steps,
+                            )
+                        )
+                    except (ValueError, NotImplementedError) as error:
+                        refused.setdefault((where, str(error)), []).append(name)
+                        break
+                else:
+                    overrides.add(name, spec, tuple(built_variants), section)
         if refused:
             reasons = "; ".join(
                 f"{where}: {reason} ({len(names)} layers: {', '.join(names[:8])}"
@@ -626,17 +637,25 @@ class BasePipeline(nn.Module):
             raise ValueError(
                 f"The kernel of a rule cannot run on each layer that the rule covers. {reasons}"
             )
-        # Each layer that a rule covers, with the kernel that it runs without the rules.
         self._kernel_layers = [
-            (name, layer, layer.kernel) for name, layer in layers if kernels[name]
+            (name, tuple((layer, layer.kernel) for layer in variants))
+            for name, variants in by_name.items()
+            if kernels[name]
         ]
         for component in self.transformer_components:
-            getattr(self, component).kernel_override_layers = [
-                layer for name, layer, _ in self._kernel_layers if name.startswith(f"{component}.")
-            ]
+            covered_short = sorted(
+                {
+                    name[len(component) + 1 :]
+                    for name, _ in self._kernel_layers
+                    if name.startswith(f"{component}.")
+                }
+            )
+            for _, model in BasePipeline.transformer_quant_models(self, component):
+                modules = dict(model.named_modules())
+                model.kernel_override_layers = [modules[short] for short in covered_short]
         self.kernel_overrides = overrides
         built_on: Dict[str, int] = {}
-        for name, _ in layers:
+        for name in by_name:
             for where in kernels[name].values():
                 built_on[where] = built_on.get(where, 0) + 1
         logger.info(
@@ -689,12 +708,16 @@ class BasePipeline(nn.Module):
         if row is self._kernel_row:
             return
         self._kernel_row = row
-        for name, layer, default in self._kernel_layers:
-            layer.bind_kernel(row.get(name, default))
+        for name, variants in self._kernel_layers:
+            selected = row.get(name)
+            if selected is None:
+                for layer, default in variants:
+                    layer.bind_kernel(default)
+            else:
+                for (layer, _), kernel in zip(variants, selected):
+                    layer.bind_kernel(kernel)
         # The CUDA graphs of a transformer have the kernels of its layers in their key.
-        for component in self.transformer_components:
-            model = getattr(self, component)
-            # A compiled transformer reads the attributes of the module that it wraps.
+        for _, model in BasePipeline.transformer_quant_models(self):
             model = getattr(model, "_orig_mod", model)
             model.kernel_override_key = tuple(
                 id(layer.kernel) for layer in model.kernel_override_layers

@@ -79,7 +79,7 @@
           "title": "Kernel"
         },
         "overrides": {
-          "description": "Ordered rules that select the kernel of attention layers by module, layer, denoising step and request. Cannot be combined with ignore, ignore_steps, disabled_until_timestep or dense_layers.",
+          "description": "Ordered rules that select the kernel of attention layers by module, layer, denoising step and request. Rules take precedence over pre-existing layer and step exclusions on the axes they specify; omitted axes and unmatched layers or steps fall back on pre-existing settings.",
           "items": {
             "$ref": "#/$defs/AttentionKernelRule"
           },
@@ -2014,13 +2014,6 @@
       },
       "then": {
         "properties": {
-          "attention_config": {
-            "properties": {
-              "overrides": {
-                "maxItems": 0
-              }
-            }
-          },
           "quant_config": {
             "allOf": [
               {

@@ -21,7 +21,11 @@ import torch.nn as nn
 
 from tensorrt_llm._torch.attention.backends.sparse.timestep_phase import graph_phase_for_timestep
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
-from tensorrt_llm._torch.visual_gen.kernel_overrides import register_cuda_graph_key, rule_kernels
+from tensorrt_llm._torch.visual_gen.kernel_overrides import (
+    register_cuda_graph_key,
+    rule_kernels,
+    rule_specs,
+)
 from tensorrt_llm._torch.visual_gen.token_order import require_native_token_order
 from tensorrt_llm.visual_gen.args import VCQuantAttentionConfig
 from tensorrt_llm.visual_gen.sparse_attention import BaseSparseAttentionConfig
@@ -104,17 +108,16 @@ class BaseDiffusionModel(nn.Module):
         """
         register_cuda_graph_key(self, runner)
         quant_config = self.model_config.attention.quant_attention_config
-        if quant_config is not None and quant_config.ignore_steps:
+        quant_configs = [quant_config] + [
+            getattr(kernel, "quant_attention_config", None)
+            for kernel in rule_kernels(self.model_config.attention)
+        ]
+        if any(config is not None and config.ignore_steps for config in quant_configs):
             state = self.model_config.attention_metadata_state
             runner.register_extra_key_fn(
                 "attention_quant_ignored",
                 lambda *args, **kwargs: state.get("attention_quant_ignored", False),
             )
-        # The default kernel or the kernel of a rule can have the recipe.
-        quant_configs = [quant_config] + [
-            getattr(kernel, "quant_attention_config", None)
-            for kernel in rule_kernels(self.model_config.attention)
-        ]
         if any(
             isinstance(config, VCQuantAttentionConfig) and not config.repair_budget
             for config in quant_configs
@@ -132,14 +135,31 @@ class BaseDiffusionModel(nn.Module):
                 lambda *args, **kwargs: vc_smooth_phase(state.get("denoise_step")),
             )
 
-        sparse_config = self.model_config.attention.sparse_attention_config
-        if not isinstance(sparse_config, BaseSparseAttentionConfig):
+        sparse_configs = [self.model_config.attention.sparse_attention_config] + [
+            spec.effective_kernel().sparse_attention_config
+            for spec in rule_specs(self.model_config.attention)
+            if not spec.override_steps
+        ]
+        cutoffs = {
+            cutoff
+            for cfg in sparse_configs
+            if isinstance(cfg, BaseSparseAttentionConfig)
+            for cutoff in (
+                cfg.resolve_disabled_until_timestep(
+                    pretrained_config=self.model_config.pretrained_config,
+                ),
+            )
+            if cutoff is not None
+        }
+        if not cutoffs:
             return
-        disabled_until_timestep = sparse_config.resolve_disabled_until_timestep(
-            pretrained_config=self.model_config.pretrained_config,
-        )
-        if disabled_until_timestep is None:
-            return
+        if len(cutoffs) > 1:
+            raise ValueError(
+                f"Multiple distinct disabled_until_timestep values ({sorted(cutoffs)}) are "
+                "active across attention_config and overrides rules without steps; specify steps "
+                "on the rule in overrides instead."
+            )
+        (disabled_until_timestep,) = cutoffs
 
         # Timestep-scheduled sparse attention switches graph-visible behavior at
         # the cutoff while tensor shapes stay unchanged, and the backends prepare

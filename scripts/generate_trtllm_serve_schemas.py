@@ -929,7 +929,6 @@ def generate_visual_gen_schema() -> dict:
             "then": {
                 "properties": {
                     "runtime_lora_config": {"type": "null"},
-                    "attention_config": {"properties": {"overrides": {"maxItems": 0}}},
                     "quant_config": {
                         "required": ["quant_algo"],
                         "properties": {"quant_algo": {"type": "string", "minLength": 1}},

@@ -16,7 +16,7 @@
 
 import pytest
 
-from tensorrt_llm._torch.visual_gen.kernel_overrides import KernelOverrides
+from tensorrt_llm._torch.visual_gen.kernel_overrides import KernelOverrides, RuleKernel
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
     AttentionKernelConfig,
@@ -57,8 +57,8 @@ def _overrides(rules, modules=None, **more):
     overrides = KernelOverrides({SECTION: _config(rules)})
     names = {_kernel(alias): alias for alias in ALIASES}
     for module, kernels in overrides.kernels(modules or _wan(), SECTION, **more).items():
-        for kernel in kernels:
-            overrides.add(module, kernel, names[kernel], SECTION)
+        for spec in kernels:
+            overrides.add(module, spec, names[spec.kernel], SECTION)
     return overrides
 
 
@@ -132,29 +132,36 @@ def test_kernels_with_the_same_content_are_one_key():
         ({"overrides": [{"outputs": ["image"], "kernel": "plain"}]}, "outputs"),
         (
             {
+                "backend": "TRTLLM",
+                "quant_attention_config": {"ignore_steps": [0]},
                 "aliases": {
                     **ALIASES,
                     "steps": {
                         "backend": "TRTLLM",
-                        "quant_attention_config": {"ignore_steps": [0]},
+                        "quant_attention_config": {"ignore_steps": [1]},
                     },
                 },
-                "overrides": [{"kernel": "steps"}],
+                "overrides": [{"layers": [0], "kernel": "steps"}],
             },
-            "sets ignore_steps",
+            "Multiple distinct ignore_steps",
         ),
         (
             {
+                "backend": "CUTEDSL",
+                "sparse_attention_config": {**SPARSE_CONFIG, "disabled_until_timestep": 0.9},
                 "aliases": {
                     **ALIASES,
                     "dense": {
                         "backend": "CUTEDSL",
-                        "sparse_attention_config": {**SPARSE_CONFIG, "disabled_until_timestep": 0},
+                        "sparse_attention_config": {
+                            **SPARSE_CONFIG,
+                            "disabled_until_timestep": 0.7,
+                        },
                     },
                 },
-                "overrides": [{"kernel": "dense"}],
+                "overrides": [{"layers": [0], "kernel": "dense"}],
             },
-            "sets disabled_until_timestep",
+            "Multiple distinct disabled_until_timestep",
         ),
         (
             {
@@ -181,12 +188,61 @@ def test_config_refuses(fields, message):
         AttentionConfig(**fields)
 
 
-def test_overrides_refuse_linear_ignore_steps():
-    with pytest.raises(ValueError, match="Linear ignore_steps cannot be combined"):
-        VisualGenArgs(
-            quant_config={"quant_algo": "FP8", "ignore_steps": [0]},
-            attention_config=_config([{"kernel": "cudnn"}]),
-        )
+def test_overrides_compose_with_preexisting_exclusions_and_linear_ignore_steps():
+    VisualGenArgs(
+        quant_config={"quant_algo": "FP8", "dynamic": True, "ignore_steps": [0]},
+        attention_config={
+            "backend": "CUTEDSL",
+            "sparse_attention_config": {
+                "algorithm": "sol_attn",
+                "disabled_until_timestep": 0.95,
+                "dense_layers": [0],
+            },
+            "aliases": {
+                **ALIASES,
+                "quant_sched": {
+                    "backend": "TRTLLM",
+                    "quant_attention_config": {"ignore_steps": [0, 2], "ignore": ["blocks.0.*"]},
+                },
+            },
+            # Because steps and layers are both set on the rule, ignore and ignore_steps on
+            # quant_sched are overridden rather than conflicting.
+            "overrides": [{"layers": [1], "steps": ["2-"], "kernel": "quant_sched"}],
+        },
+    )
+
+
+def test_rule_kernel_clears_only_axes_that_rule_specifies():
+    kernel = AttentionKernelConfig(
+        backend="TRTLLM",
+        quant_attention_config={
+            "qk_dtype": "fp8",
+            "v_dtype": "fp8",
+            "ignore": ["a"],
+            "ignore_steps": [0],
+        },
+        sparse_attention_config={
+            "algorithm": "sol_attn",
+            "disabled_until_timestep": 0.8,
+            "dense_layers": [0],
+        },
+    )
+    none_overridden = RuleKernel(
+        kernel, override_layers=False, override_steps=False
+    ).effective_kernel()
+    assert none_overridden == kernel
+
+    layers_only = RuleKernel(kernel, override_layers=True, override_steps=False).effective_kernel()
+    assert layers_only.quant_attention_config.ignore == []
+    assert layers_only.quant_attention_config.ignore_steps == [0]
+    assert layers_only.sparse_attention_config.dense_layers is None
+    assert layers_only.sparse_attention_config.disabled_until_timestep == 0.8
+
+    steps_only = RuleKernel(kernel, override_layers=False, override_steps=True).effective_kernel()
+    assert steps_only.quant_attention_config.ignore == ["a"]
+    assert steps_only.quant_attention_config.ignore_steps == []
+    assert steps_only.sparse_attention_config.dense_layers == [0]
+    assert steps_only.sparse_attention_config.disabled_until_timestep is None
 
 
 # ---- The matching ----------------------------------------------------------------------
@@ -245,9 +301,23 @@ def test_last_rule_wins_and_nested_rule_inherits():
 def test_kernels_lists_the_kernels_of_each_module():
     rules = [{"layers": [1], "kernel": "sparse"}, {"layers": ["1-2"], "kernel": "sparse"}]
     kernels = KernelOverrides({SECTION: _config(rules)}).kernels(_wan(), SECTION)
+    expected = RuleKernel(_kernel("sparse"), override_layers=True, override_steps=False)
     assert kernels["transformer.blocks.0.attn1"] == {}
-    assert kernels["transformer.blocks.1.attn1"] == {_kernel("sparse"): f"{SECTION}.overrides[0]"}
-    assert kernels["transformer.blocks.2.attn1"] == {_kernel("sparse"): f"{SECTION}.overrides[1]"}
+    assert kernels["transformer.blocks.1.attn1"] == {expected: f"{SECTION}.overrides[0]"}
+    assert kernels["transformer.blocks.2.attn1"] == {expected: f"{SECTION}.overrides[1]"}
+
+
+def test_step_table_is_compact_for_large_step_bounds_and_rejects_unadded_kernel():
+    overrides = _overrides([{"steps": ["1000000-"], "kernel": "sparse"}])
+    table = overrides.table(SECTION)
+    assert len(table.rows) == 2
+    assert set(_get(overrides, step=999999)) == {"default"}
+    assert set(_get(overrides, step=1000000)) == {"sparse"}
+
+    unadded = KernelOverrides({SECTION: _config([{"layers": [1], "kernel": "sparse"}])})
+    unadded.kernels(_wan(), SECTION)
+    with pytest.raises(RuntimeError, match="was not added"):
+        unadded.table(SECTION)
 
 
 def test_modules_match_the_name_with_and_without_its_component():

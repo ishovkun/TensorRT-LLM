@@ -554,11 +554,11 @@ The rules have this behavior:
   Cosmos3, and the `transformer` and `transformer_2` of Wan 2.2.
 - A rule with `steps` does not apply to a layer that runs one time for a request, such as the
   `language_model` layers of Cosmos3. The load logs a warning.
-- `overrides` replaces the older switches. With `overrides`, do not set `ignore` or
-  `ignore_steps` of `quant_attention_config`, `disabled_until_timestep` or `dense_layers` of
-  `sparse_attention_config`, or `ignore_steps` of `quant_config`. State the layers and the steps
-  as rules.
-- The sparsity schedule of a calibrated checkpoint applies to the default kernel only.
+- Rules take precedence over pre-existing layer and step exclusions (`ignore`, `ignore_steps`,
+  `disabled_until_timestep`, `dense_layers`, and checkpoint sparsity schedules) on the axes they
+  specify. When `overrides` is absent, when no rule matches a layer or step, or when a matching
+  rule omits `steps` or `layers`/`modules`, the omitted axis falls back on those pre-existing
+  settings.
 - The load logs the number of layers that build the kernel of each rule.
 - Warmup runs each combination of kernels that a request of the warmup shape can use. Each
   combination has its own CUDA graphs.

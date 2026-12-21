@@ -11,6 +11,7 @@ from torch import nn
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from ..config import DiffusionModelConfig, create_attention_metadata_state
+from ..kernel_overrides import rule_kernels
 
 
 @dataclass(frozen=True)
@@ -22,10 +23,18 @@ class TransformerQuantSchedule:
 
     @classmethod
     def from_config(cls, config: DiffusionModelConfig) -> "TransformerQuantSchedule":
-        recipe = config.attention.quant_attention_config
+        quant_configs = [config.attention.quant_attention_config] + [
+            getattr(kernel, "quant_attention_config", None)
+            for kernel in rule_kernels(config.attention)
+        ]
         return cls(
             frozenset(getattr(config.quant_config, "ignore_steps", ())),
-            frozenset(recipe.ignore_steps if recipe is not None else ()),
+            frozenset(
+                step
+                for recipe in quant_configs
+                if recipe is not None
+                for step in recipe.ignore_steps
+            ),
         )
 
     @property

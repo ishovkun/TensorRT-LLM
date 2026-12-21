@@ -863,8 +863,9 @@ class AttentionConfig(AttentionKernelConfig):
         status="prototype",
         description=(
             "Ordered rules that select the kernel of attention layers by module, layer, "
-            "denoising step and request. Cannot be combined with ignore, ignore_steps, "
-            "disabled_until_timestep or dense_layers."
+            "denoising step and request. Rules take precedence over pre-existing layer and "
+            "step exclusions on the axes they specify; omitted axes and unmatched layers or "
+            "steps fall back on pre-existing settings."
         ),
     )
 
@@ -927,7 +928,9 @@ class AttentionConfig(AttentionKernelConfig):
 
     @model_validator(mode="after")
     def _validate_kernel_rules(self) -> "AttentionConfig":
-        kernels: List[Tuple[str, AttentionKernelConfig]] = [("attention_config", self)]
+        kernels: List[Tuple[str, AttentionKernelConfig, bool, bool]] = [
+            ("attention_config", self, False, False)
+        ]
 
         def check(rules: List[AttentionKernelRule], above: List[str], where: str) -> None:
             for index, rule in enumerate(rules):
@@ -940,29 +943,25 @@ class AttentionConfig(AttentionKernelConfig):
                         f"{here} repeats {', '.join(repeated)} of a rule above it. A nested "
                         "rule already has the conditions of the rules above it."
                     )
+                combined = above + rule.conditions()
                 if rule.kernel is not None:
-                    kernels.append((f"{here}.kernel", rule.kernel))
-                check(rule.overrides, above + rule.conditions(), f"{here}.overrides")
+                    kernels.append(
+                        (
+                            f"{here}.kernel",
+                            rule.kernel,
+                            "modules" in combined or "layers" in combined,
+                            "steps" in combined,
+                        )
+                    )
+                check(rule.overrides, combined, f"{here}.overrides")
 
         check(self.overrides, [], "attention_config.overrides")
         if not self.overrides:
             return self
-        for name, kernel in kernels:
+        ignore_step_sets = set()
+        cutoffs = set()
+        for name, kernel, override_layers, override_steps in kernels:
             quant, sparse = kernel.quant_attention_config, kernel.sparse_attention_config
-            old = [
-                field
-                for config, fields in (
-                    (quant, ("ignore", "ignore_steps")),
-                    (sparse, ("disabled_until_timestep", "dense_layers")),
-                )
-                for field in fields
-                if getattr(config, field, None) not in (None, [])
-            ]
-            if old:
-                raise ValueError(
-                    f"{name} sets {', '.join(old)}. With overrides, the rules select the "
-                    "layers and the steps of each kernel."
-                )
             if name != "attention_config" and getattr(sparse, "algorithm", None) == "vsa":
                 raise ValueError(
                     f"{name} selects Video Sparse Attention. A model runs it only as the "
@@ -975,6 +974,28 @@ class AttentionConfig(AttentionKernelConfig):
                     f"{name} has another token_order than the default kernel. A model has one "
                     "token order."
                 )
+            has_ignore = not override_layers and bool(getattr(quant, "ignore", None))
+            has_ignore_steps = not override_steps and bool(getattr(quant, "ignore_steps", None))
+            if has_ignore and has_ignore_steps:
+                raise ValueError(
+                    f"{name}: ignore and ignore_steps are mutually exclusive on "
+                    "quant_attention_config."
+                )
+            if has_ignore_steps:
+                ignore_step_sets.add(frozenset(quant.ignore_steps))
+            if not override_steps and getattr(sparse, "disabled_until_timestep", None) is not None:
+                cutoffs.add(sparse.disabled_until_timestep)
+        if len(ignore_step_sets) > 1:
+            raise ValueError(
+                "Multiple distinct ignore_steps lists are active across attention_config and "
+                "overrides rules without steps; specify steps on the rule in overrides instead."
+            )
+        if len(cutoffs) > 1:
+            raise ValueError(
+                "Multiple distinct disabled_until_timestep values are active across "
+                "attention_config and overrides rules without steps; specify steps on the rule "
+                "in overrides instead."
+            )
         return self
 
 
@@ -1669,10 +1690,6 @@ class VisualGenArgs(StrictBaseModel):
             raise ValueError("ignore_steps cannot be combined with diffusion step caching")
         if linear_quant_ignore_steps and self.runtime_lora_config is not None:
             raise ValueError("Linear ignore_steps cannot be combined with runtime LoRA fusion")
-        if linear_quant_ignore_steps and self.attention_config.overrides:
-            raise ValueError(
-                "Linear ignore_steps cannot be combined with attention_config.overrides"
-            )
         return self
 
     @model_validator(mode="before")

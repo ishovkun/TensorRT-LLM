@@ -986,18 +986,16 @@ def test_visual_gen_attention_kernel_rules_schema_matches_runtime(
             VisualGenArgs.model_validate(config)
 
 
-def test_visual_gen_kernel_rules_reject_linear_ignore_steps(schemas: dict[str, dict]) -> None:
-    from pydantic import ValidationError
-
+def test_visual_gen_kernel_rules_allow_linear_ignore_steps(schemas: dict[str, dict]) -> None:
     from tensorrt_llm.visual_gen.args import VisualGenArgs
 
     config = {
-        "quant_config": {"quant_algo": "FP8", "ignore_steps": [0]},
+        "quant_config": {"quant_algo": "FP8", "dynamic": True, "ignore_steps": [0]},
         "attention_config": {"aliases": _KERNEL_ALIASES, "overrides": [{"kernel": "plain"}]},
     }
-    assert not Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).is_valid(config)
-    with pytest.raises(ValidationError):
-        VisualGenArgs.model_validate(config)
+    errors = list(Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).iter_errors(config))
+    assert not errors, [error.message for error in errors]
+    VisualGenArgs.model_validate(config)
 
 
 @pytest.mark.parametrize(

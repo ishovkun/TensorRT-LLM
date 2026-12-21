@@ -684,10 +684,11 @@ class WanBlock(nn.Module):
         freqs = (freqs_cos, freqs_sin) if freqs_cos is not None and freqs_sin is not None else None
 
         attn1_kwargs = {}
-        # A rule can bind a kernel without VSA to this layer. That kernel takes no gates.
-        if self.to_gate_compress is not None and self.attn1.sparse_algorithm == "vsa":
-            attn1_kwargs["gate_compress"] = self.to_gate_compress(normed)
-            attn1_kwargs["gate_fine"] = self.to_gate_fine(normed)
+        if self.attn1.sparse_algorithm == "vsa":
+            if self.to_gate_compress is not None:
+                attn1_kwargs["gate_compress"] = self.to_gate_compress(normed)
+            if self.to_gate_fine is not None:
+                attn1_kwargs["gate_fine"] = self.to_gate_fine(normed)
 
         # Self-attention with RoPE. Async-ulysses dispatches to forward_async
         # so each V/Q/K GEMM + norm + RoPE overlaps with the peer push on the

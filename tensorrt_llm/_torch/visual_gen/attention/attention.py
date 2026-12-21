@@ -27,6 +27,7 @@ from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig,
 from ...modules.linear import Linear, TensorParallelMode, WeightMode, WeightsLoadingConfig
 from ...utils import Fp4QuantizedTensor
 from ..config import DiffusionModelConfig, create_attention_metadata_state
+from ..kernel_overrides import RuleKernel
 from ..modules.rms_norm import RMSNormTPAware
 from .backends.dense_fp8 import LOG2E, dense_fp8_serves
 from .backends.interface import AttentionBackend, AttentionTensorLayout
@@ -135,8 +136,7 @@ class Attention(nn.Module):
         self._kernel_parallel_args = (enable_sequence_parallel, async_ulysses)
         self._init_modules(config, eps)
         self._init_kernel(config)
-        # The kernel that the layer runs. Its state is in the attributes of the layer.
-        self._kernel: dict = {}
+        self._kernel = {name: self.__dict__[name] for name in self._KERNEL_STATE}
 
     # The attributes that hold the attention kernel of the layer.
     _KERNEL_STATE = (
@@ -150,12 +150,15 @@ class Attention(nn.Module):
         "_fp8_qkv_producer",
     )
 
-    def _init_kernel(self, config: DiffusionModelConfig, by_rule: bool = False) -> None:
-        """Set the attributes in ``_KERNEL_STATE`` for the kernel of ``config.attention``.
-
-        ``by_rule`` is true for a kernel that a rule of ``attention_config.overrides`` selects.
-        Such a kernel does not follow the sparse schedule and the ignore list of the checkpoint.
-        """
+    def _init_kernel(
+        self,
+        config: DiffusionModelConfig,
+        by_rule: bool = False,
+        *,
+        override_layers: bool = False,
+        override_steps: bool = False,
+    ) -> None:
+        """Set the attributes in ``_KERNEL_STATE`` for the kernel of ``config.attention``."""
         enable_sequence_parallel, _ = self._kernel_parallel_args
         separate_qkv_is_self_attention = self.separate_qkv_is_self_attention
 
@@ -248,7 +251,13 @@ class Attention(nn.Module):
         self._quantization_excluded = recipe is not None and is_quant_excluded(
             recipe, self.module_name
         )
-        self._init_kernel_backends(config, by_rule, masked_fallback_backend)
+        self._init_kernel_backends(
+            config,
+            by_rule,
+            masked_fallback_backend,
+            override_layers=override_layers,
+            override_steps=override_steps,
+        )
 
     def _init_modules(self, config: DiffusionModelConfig, eps: float) -> None:
         """Create the projections, the Q/K norms and the output layer."""
@@ -340,7 +349,13 @@ class Attention(nn.Module):
         )
 
     def _init_kernel_backends(
-        self, config: DiffusionModelConfig, by_rule: bool, masked_fallback_backend: Optional[str]
+        self,
+        config: DiffusionModelConfig,
+        by_rule: bool,
+        masked_fallback_backend: Optional[str],
+        *,
+        override_layers: bool = False,
+        override_steps: bool = False,
     ) -> None:
         """Create the backends of the kernel that ``_init_kernel`` selects."""
         enable_sequence_parallel, async_ulysses = self._kernel_parallel_args
@@ -356,7 +371,7 @@ class Attention(nn.Module):
         metadata_state = None
         if by_rule:
             metadata_state = self._attention_metadata_state.setdefault(
-                ("kernel", config.attention),
+                ("kernel", config.attention, override_layers, override_steps),
                 ChainMap(create_attention_metadata_state(), self._attention_metadata_state),
             )
         # Ulysses (head-sharding) is orthogonal to CP (sequence-sharding), so it
@@ -383,10 +398,11 @@ class Attention(nn.Module):
             "CUTEDSL",
         ):
             sparse_params = sparse_config.to_sparse_params(
-                module_name=self.module_name,
+                module_name=None if override_layers else self.module_name,
                 pretrained_config=config.pretrained_config,
-                follow_checkpoint_schedule=not by_rule,
             )
+            if override_steps and sparse_params is not None:
+                sparse_params.scheduler.disabled_until_timestep = None
         elif isinstance(sparse_config, SolAttentionConfig) and backend_name in (
             "TRTLLM",
             "CUTEDSL",
@@ -454,7 +470,13 @@ class Attention(nn.Module):
         if "supports_kernel_overrides" not in cls.__dict__:
             cls.supports_kernel_overrides = False
 
-    def build_kernel(self, attention_config: "AttentionKernelConfig") -> dict:
+    def build_kernel(
+        self,
+        attention_config: "AttentionKernelConfig",
+        *,
+        override_layers: bool = True,
+        override_steps: bool = True,
+    ) -> dict:
         """Build the kernel of this layer for ``attention_config`` and return it unbound.
 
         Raises:
@@ -465,13 +487,19 @@ class Attention(nn.Module):
             raise NotImplementedError(
                 f"{type(self).__name__} does not yet support attention_config.overrides."
             )
+        effective = RuleKernel(attention_config, override_layers, override_steps).effective_kernel()
         bound = {name: self.__dict__[name] for name in self._KERNEL_STATE}
         try:
-            config = self._model_config.model_copy(update={"attention": attention_config})
-            self._init_kernel(config, by_rule=True)
-            if self.attn_backend != attention_config.backend:
+            config = self._model_config.model_copy(update={"attention": effective})
+            self._init_kernel(
+                config,
+                by_rule=True,
+                override_layers=override_layers,
+                override_steps=override_steps,
+            )
+            if self.attn_backend != effective.backend:
                 raise ValueError(
-                    f"{type(self).__name__} runs the {attention_config.backend} backend on "
+                    f"{type(self).__name__} runs the {effective.backend} backend on "
                     f"{self.attn_backend}"
                 )
             return {name: self.__dict__[name] for name in self._KERNEL_STATE}
@@ -488,7 +516,6 @@ class Attention(nn.Module):
         """Make ``kernel`` the kernel that the layer runs."""
         if kernel is self._kernel:
             return
-        self._kernel.update({name: self.__dict__[name] for name in self._KERNEL_STATE})
         self.__dict__.update(kernel)
         self._kernel = kernel
         self._fp8_output = self._fp8_to_out and self._kernel_gives_fp8_output()

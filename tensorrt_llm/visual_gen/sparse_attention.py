@@ -22,7 +22,6 @@ from pydantic import Field as PydanticField
 from pydantic import field_validator
 
 from tensorrt_llm.llmapi.utils import StrictBaseModel
-from tensorrt_llm.logger import logger
 
 # Token orderings a model may apply around its block stack; see
 # tensorrt_llm._torch.visual_gen.token_order.
@@ -101,24 +100,12 @@ class SkipSoftmaxAttentionConfig(BaseSparseAttentionConfig):
         module_name = kwargs.get("module_name", None)
         ckpt_sparse_attention_config = self._ckpt_sparse_attention_config_from_kwargs(kwargs)
 
+        if module_name is not None and self._is_disabled(module_name, ckpt_sparse_attention_config):
+            return None
+
         disabled_until_timestep = self.resolve_disabled_until_timestep(
             checkpoint_config=ckpt_sparse_attention_config,
         )
-        ignored = module_name is not None and self._is_disabled(
-            module_name, ckpt_sparse_attention_config
-        )
-        if not kwargs.get("follow_checkpoint_schedule", True):
-            # A rule of attention_config.overrides selects the layers and the steps.
-            if ignored or disabled_until_timestep is not None:
-                logger.warning_once(
-                    "A rule of attention_config.overrides selects a skip_softmax kernel. The "
-                    "kernel does not follow the ignore list and the timestep cutoff of the "
-                    "checkpoint.",
-                    key="skip_softmax_rule_overrides_checkpoint_schedule",
-                )
-            ignored, disabled_until_timestep = False, None
-        if ignored:
-            return None
 
         threshold_scale_factor = self.resolve_threshold_scale_factor(ckpt_sparse_attention_config)
         if threshold_scale_factor is None:
