@@ -501,18 +501,6 @@ class QwenJointAttention(Attention):
     currently limited to predefined masks.
     """
 
-    _KERNEL_STATE = Attention._KERNEL_STATE + (
-        "_supports_key_padding_mask",
-        "_uses_sequence_parallel_attention",
-    )
-
-    def _init_kernel(self, config: DiffusionModelConfig, by_rule: bool = False) -> None:
-        super()._init_kernel(config, by_rule)
-        self._supports_key_padding_mask = _supports_qwen_key_padding_mask(
-            self.attn_backend, self.attn
-        )
-        self._uses_sequence_parallel_attention = _is_qwen_sequence_parallel_attention(self.attn)
-
     def __init__(
         self,
         dim: int,
@@ -542,6 +530,10 @@ class QwenJointAttention(Attention):
             separate_qkv_is_self_attention=True,
         )
         self.head_dim = attention_head_dim
+        self._supports_key_padding_mask = _supports_qwen_key_padding_mask(
+            self.attn_backend, self.attn
+        )
+        self._uses_sequence_parallel_attention = _is_qwen_sequence_parallel_attention(self.attn)
 
         tp_mode = TensorParallelMode.COLUMN if self.tp_size > 1 else None
 

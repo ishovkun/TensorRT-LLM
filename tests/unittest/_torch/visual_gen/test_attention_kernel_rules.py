@@ -156,6 +156,19 @@ def test_kernels_with_the_same_content_are_one_key():
             },
             "sets disabled_until_timestep",
         ),
+        (
+            {
+                "aliases": {
+                    **ALIASES,
+                    "vsa": {
+                        "backend": "TRTLLM",
+                        "sparse_attention_config": {"algorithm": "vsa", "vsa_sparsity": 0.5},
+                    },
+                },
+                "overrides": [{"kernel": "vsa"}],
+            },
+            "selects Video Sparse Attention",
+        ),
         # A value of the wrong type is an error of its field.
         ({"kernel": {"backend": "CUDNN"}}, "kernel"),
         ({"aliases": {"bad": "CUDNN"}, "kernel": "bad"}, "aliases.bad"),

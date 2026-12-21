@@ -688,6 +688,7 @@ class Cosmos3CausalAttention(Attention):
     - Pass causal mask to backend
     """
 
+    supports_kernel_overrides = True
     # The pipeline caches the keys and values of this pathway for the request, so a kernel
     # rule on steps does not apply to it.
     runs_once_per_request = True
@@ -808,22 +809,50 @@ class Cosmos3CrossAttention(Attention):
         layer_idx: int = 0,
         module_name: Optional[str] = None,
     ):
+        original_backend = model_config.attention.backend
+        # The Sim path runs this attention over the K/V cache and keeps whatever
+        # backend the config asks for; the bidirectional path needs one that keeps
+        # padded cross-attention semantics.
+        is_sim = getattr(model_config.pretrained_config, SIM_CONFIG_KEY, None) is not None
+        resolved_backend = (
+            original_backend
+            if is_sim
+            else _resolve_cosmos3_cross_attention_backend(
+                original_backend,
+                model_config.visual_gen_mapping,
+                model_config.attention.quant_attention_config,
+            )
+        )
+        if resolved_backend != original_backend:
+            model_config.attention.backend = resolved_backend
+            # Warn once per (module class, requested, resolved) triple so the
+            # fallback is visible without per-module-instance log spam.
+            logger.warning_once(
+                f"{type(self).__name__}: requested attention backend {original_backend} "
+                f"is not supported for Cosmos3 cross-attention; "
+                f"falling back to {resolved_backend}.",
+                key=(type(self).__name__, original_backend, resolved_backend),
+            )
+
         static_fp8 = uses_static_fp8(model_config)
 
-        super().__init__(
-            hidden_size=hidden_size,
-            num_attention_heads=num_attention_heads,
-            num_key_value_heads=num_key_value_heads,
-            head_dim=head_dim,
-            qkv_mode=QKVMode.SEPARATE_QKV if static_fp8 else QKVMode.FUSE_QKV,
-            qk_norm=False,
-            qk_norm_mode="per_head",
-            bias=False,
-            config=model_config,
-            layer_idx=layer_idx,
-            module_name=module_name,
-            enable_sequence_parallel=True,
-        )
+        try:
+            super().__init__(
+                hidden_size=hidden_size,
+                num_attention_heads=num_attention_heads,
+                num_key_value_heads=num_key_value_heads,
+                head_dim=head_dim,
+                qkv_mode=QKVMode.SEPARATE_QKV if static_fp8 else QKVMode.FUSE_QKV,
+                qk_norm=False,
+                qk_norm_mode="per_head",
+                bias=False,
+                config=model_config,
+                layer_idx=layer_idx,
+                module_name=module_name,
+                enable_sequence_parallel=True,
+            )
+        finally:
+            model_config.attention.backend = original_backend
         vgm = model_config.visual_gen_mapping
         self._sequence_parallel = vgm is not None and vgm.seq_size > 1
 
@@ -836,34 +865,20 @@ class Cosmos3CrossAttention(Attention):
         self.eps = eps
         self.interleave = False
 
+    supports_kernel_overrides = True
     _KERNEL_STATE = Attention._KERNEL_STATE + ("_runs_on_trtllm",)
 
     def _init_kernel(self, config: DiffusionModelConfig, by_rule: bool = False) -> None:
-        original_backend = config.attention.backend
-        # The Sim path runs this attention over the K/V cache and keeps whatever
-        # backend the config asks for; the bidirectional path needs one that keeps
-        # padded cross-attention semantics.
         is_sim = getattr(config.pretrained_config, SIM_CONFIG_KEY, None) is not None
-        resolved_backend = (
-            original_backend
-            if is_sim
-            else _resolve_cosmos3_cross_attention_backend(
-                original_backend,
+        if by_rule and not is_sim:
+            # The constructor gives the default kernel its backend in the same way.
+            backend = _resolve_cosmos3_cross_attention_backend(
+                config.attention.backend,
                 config.visual_gen_mapping,
                 config.attention.quant_attention_config,
             )
-        )
-        if resolved_backend != original_backend:
-            attention = config.attention.model_copy(update={"backend": resolved_backend})
+            attention = config.attention.model_copy(update={"backend": backend})
             config = config.model_copy(update={"attention": attention})
-            # Warn once per (module class, requested, resolved) triple so the
-            # fallback is visible without per-module-instance log spam.
-            logger.warning_once(
-                f"{type(self).__name__}: requested attention backend {original_backend} "
-                f"is not supported for Cosmos3 cross-attention; "
-                f"falling back to {resolved_backend}.",
-                key=(type(self).__name__, original_backend, resolved_backend),
-            )
         super()._init_kernel(config, by_rule)
         if is_sim and (by_rule or getattr(config.attention, "overrides", None)):
             # Without rules, the Sim pipeline does these two checks on the kernel of one layer.

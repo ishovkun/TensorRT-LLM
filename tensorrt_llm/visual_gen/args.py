@@ -963,6 +963,11 @@ class AttentionConfig(AttentionKernelConfig):
                     f"{name} sets {', '.join(old)}. With overrides, the rules select the "
                     "layers and the steps of each kernel."
                 )
+            if name != "attention_config" and getattr(sparse, "algorithm", None) == "vsa":
+                raise ValueError(
+                    f"{name} selects Video Sparse Attention. A model runs it only as the "
+                    "default kernel of attention_config."
+                )
             if getattr(sparse, "token_order", "native") != getattr(
                 self.sparse_attention_config, "token_order", "native"
             ):

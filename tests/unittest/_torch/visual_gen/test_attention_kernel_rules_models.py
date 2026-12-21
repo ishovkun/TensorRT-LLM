@@ -21,7 +21,6 @@ import test_cosmos3_sim_transformer as sim_tests
 import test_cosmos3_transformer as cosmos3_tests
 import test_flux_transformer as flux_tests
 import test_hunyuan_video1_5_transformer as hunyuan_tests
-import test_ltx2_transformer as ltx2_tests
 import test_wan_transformer as wan_tests
 import torch
 
@@ -29,20 +28,12 @@ from tensorrt_llm._torch.visual_gen.attention.backends.sparse.vsa import (
     VSAMetadataBuilder,
     set_vsa_forward_context,
 )
-from tensorrt_llm._torch.visual_gen.config import (
-    DiffusionModelConfig,
-    create_attention_metadata_state,
-)
+from tensorrt_llm._torch.visual_gen.config import create_attention_metadata_state
 from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunner, CUDAGraphRunnerConfig
 from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import Cosmos3VFMTransformer
 from tensorrt_llm._torch.visual_gen.models.flux.transformer_flux import FluxTransformer2DModel
 from tensorrt_llm._torch.visual_gen.models.hunyuan_video1_5.transformer_hunyuan_video1_5 import (
     HunyuanVideo15Transformer3DModel,
-)
-from tensorrt_llm._torch.visual_gen.models.ltx2.ltx2_core.modality import Modality
-from tensorrt_llm._torch.visual_gen.models.ltx2.transformer_ltx2 import LTXModel, LTXModelType
-from tensorrt_llm._torch.visual_gen.models.qwen_image.transformer_qwen_image import (
-    QwenImageTransformer2DModel,
 )
 from tensorrt_llm._torch.visual_gen.models.wan.transformer_wan import WanTransformer3DModel
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
@@ -321,13 +312,6 @@ def test_wan_rule_takes_layers_from_video_sparse_attention():
     assert torch.equal(_wan_forward(dense), _wan_forward(plain))
 
 
-def test_wan_refuses_video_sparse_attention_in_a_rule():
-    rule = {"modules": "blocks.*.attn1", "kernel": "vsa"}
-    attention = AttentionConfig(backend="CUDNN", aliases={"vsa": VSA}, overrides=[rule])
-    with pytest.raises(ValueError, match="only as the default kernel"):
-        _wan(attention, 1)
-
-
 def test_wan_with_two_transformers_needs_modules():
     def models(rule):
         attention = _attention(backend="CUDNN", overrides=[rule])
@@ -485,163 +469,33 @@ def test_sim_with_a_rule_checks_the_default_kernel_of_each_layer(monkeypatch):
         _sim(monkeypatch, _attention(backend="VANILLA", overrides=[rule]))
 
 
-# ---- HunyuanVideo 1.5, FLUX.1, LTX-2 and Qwen-Image: the transformer only ------------------
+# ---- A model with its own attention class ---------------------------------------------------
 
 
 def _hunyuan(attention: AttentionConfig) -> HunyuanVideo15Transformer3DModel:
     model_config = hunyuan_tests._create_model_config({**hunyuan_tests.CONFIG, "num_layers": 2})
     model = HunyuanVideo15Transformer3DModel(_with_attention(model_config, attention))
-    model = model.to(DEVICE, dtype=torch.bfloat16).eval()
-    _seed_weights(model)
-    return model
-
-
-def _hunyuan_forward(model) -> torch.Tensor:
-    names = (
-        "hidden_states",
-        "encoder_hidden_states",
-        "image_embeds",
-        "encoder_attention_mask",
-        "encoder_hidden_states_2",
-        "encoder_attention_mask_2",
-        "timestep",
-    )
-    inputs = hunyuan_tests._make_inputs(hunyuan_tests.CONFIG, torch.bfloat16, DEVICE)
-    with torch.inference_mode():
-        output = model(**dict(zip(names, inputs)))
-    return output["sample"] if isinstance(output, dict) else output
-
-
-def test_hunyuan_video_rule_selects_a_layer_of_one_block_list():
-    # The joint attention of this model gives a padding mask to its kernel.
-    rule = {"modules": "transformer_blocks", "layers": [1], "kernel": "fa4"}
-    _check_rule_against_kernels_bound_by_hand(
-        _hunyuan, _hunyuan_forward, rule, {"transformer_blocks.1.attn"}, default="VANILLA"
-    )
+    return model.to(DEVICE, dtype=torch.bfloat16).eval()
 
 
 def _flux(attention: AttentionConfig) -> FluxTransformer2DModel:
     config = {**flux_tests.FLUX1_CONFIG, "num_layers": 1, "num_single_layers": 2}
     model_config = hunyuan_tests._create_model_config(config)
     model = FluxTransformer2DModel(_with_attention(model_config, attention))
-    model = model.to(DEVICE, dtype=torch.bfloat16).eval()
-    _seed_weights(model)
-    return model
+    return model.to(DEVICE, dtype=torch.bfloat16).eval()
 
 
-def _flux_forward(model) -> torch.Tensor:
-    config = flux_tests.FLUX1_CONFIG
-    generator = torch.Generator(device=DEVICE).manual_seed(0)
-
-    def random(*shape):
-        return torch.randn(*shape, device=DEVICE, dtype=torch.bfloat16, generator=generator)
-
-    with torch.inference_mode():
-        output = model(
-            hidden_states=random(1, 256, config["in_channels"]),
-            encoder_hidden_states=random(1, 32, config["joint_attention_dim"]),
-            pooled_projections=random(1, config["pooled_projection_dim"]),
-            timestep=torch.tensor([500], device=DEVICE, dtype=torch.bfloat16),
-            guidance=torch.tensor([3.5], device=DEVICE, dtype=torch.bfloat16),
-            img_ids=torch.zeros(1, 256, 3, device=DEVICE),
-            txt_ids=torch.zeros(1, 32, 3, device=DEVICE),
-        )
-    return output["sample"] if isinstance(output, dict) else output
-
-
-def test_flux_rule_selects_a_layer_of_one_block_list():
-    rule = {"modules": "single_transformer_blocks", "layers": [1], "kernel": "quant"}
-    _check_rule_against_kernels_bound_by_hand(
-        _flux, _flux_forward, rule, {"single_transformer_blocks.1.attn"}
-    )
-
-
-def test_flux_refuses_static_e4m3_attention_by_a_rule():
-    static = {
-        "backend": "CUTEDSL",
-        "quant_attention_config": {
-            "qk_dtype": "fp8",
-            "v_dtype": "fp8",
-            "v_scale_granularity": "per_tensor",
-        },
-    }
-    rule = {"modules": "single_transformer_blocks", "kernel": "static"}
-    attention = AttentionConfig(backend="CUDNN", aliases={"static": static}, overrides=[rule])
-    with pytest.raises(ValueError, match="static CUTEDSL E4M3 attention"):
-        _Parent(transformer=_flux(attention))
-
-
-def _ltx2(attention: AttentionConfig) -> LTXModel:
-    model_config = _with_attention(ltx2_tests._create_model_config(), attention)
-    config = {**ltx2_tests.VIDEO_ONLY_CONFIG, "num_layers": 2}
-    model = LTXModel(model_type=LTXModelType.VideoOnly, model_config=model_config, **config)
-    model = model.to(DEVICE, dtype=torch.bfloat16).eval()
-    _seed_weights(model)
-    return model
-
-
-def _ltx2_forward(model) -> torch.Tensor:
-    config = ltx2_tests.VIDEO_ONLY_CONFIG
-    generator = torch.Generator(device=DEVICE).manual_seed(0)
-
-    def random(*shape):
-        return torch.randn(*shape, device=DEVICE, dtype=torch.bfloat16, generator=generator)
-
-    context = random(1, 8, config["caption_channels"])
-    positions = ltx2_tests._make_video_positions(1, 16, 1, 4, 4, torch.device(DEVICE))
-    video = Modality(
-        latent=random(1, 16, config["in_channels"]),
-        timesteps=torch.tensor([0.5], device=DEVICE),
-        positions=positions,
-        context=context,
-    )
-    text_cache = model.prepare_text_cache(
-        video_context=context, video_positions=positions, dtype=torch.bfloat16
-    )
-    with torch.inference_mode():
-        return model(video=video, audio=None, text_cache=text_cache)[0]
-
-
-def test_ltx2_rule_selects_the_self_attention_of_a_block():
-    rule = {"modules": "transformer_blocks.*.attn1", "layers": [1], "kernel": "quant"}
-    _check_rule_against_kernels_bound_by_hand(
-        _ltx2, _ltx2_forward, rule, {"transformer_blocks.1.attn1"}
-    )
-
-
-def test_ltx2_stage_switch_keeps_the_kernel_of_a_rule():
-    rule = {"modules": "transformer_blocks.*.attn1", "layers": [1], "kernel": "quant"}
-    model = _ltx2(_attention(backend="CUDNN", overrides=[rule]))
-    _Parent(transformer=model)
-    layer = _layers(model)["transformer_blocks.1.attn1"]
-    bound = layer._attn
-    assert bound.quant_attention_config is not None
-    layer.set_active_attn(is_stage2=False)
-    assert layer._attn is bound
-
-
-def test_qwen_image_mask_flags_follow_the_kernel_of_a_layer():
-    rule = {"modules": "transformer_blocks", "steps": ["1-"], "kernel": "cudnn"}
-    model_config = DiffusionModelConfig(
-        device=DEVICE, attention=_attention(backend="VANILLA", overrides=[rule])
-    )
-    model_config.attention_metadata_state = create_attention_metadata_state()
-    model = QwenImageTransformer2DModel(
-        model_config=model_config,
-        patch_size=2,
-        in_channels=16,
-        out_channels=4,
-        num_layers=1,
-        attention_head_dim=16,
-        num_attention_heads=2,
-        joint_attention_dim=16,
-        axes_dims_rope=(4, 6, 6),
-    )
-    rules = _Parent(transformer=model)
-    (layer,) = _layers(model).values()
-    assert layer._supports_key_padding_mask
-    rules._select_kernels(step=1)
-    assert layer.attn_backend == "CUDNN"
-    assert not layer._supports_key_padding_mask
-    rules._select_kernels(step=0)
-    assert layer._supports_key_padding_mask
+@pytest.mark.parametrize(
+    "build, modules, layer_class",
+    [
+        (_hunyuan, "transformer_blocks", "HunyuanVideo15Attention"),
+        (_flux, "single_transformer_blocks", "FluxJointAttention"),
+    ],
+)
+def test_attention_class_of_a_model_refuses_rules_until_it_supports_them(
+    build, modules, layer_class
+):
+    rule = {"modules": modules, "layers": [1], "kernel": "cudnn"}
+    message = f"{layer_class} does not yet support attention_config.overrides"
+    with pytest.raises(ValueError, match=message):
+        _Parent(transformer=build(_attention(backend="VANILLA", overrides=[rule])))

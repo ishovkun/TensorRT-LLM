@@ -445,12 +445,26 @@ class Attention(nn.Module):
         # The FP8 attention output is quantized with to_out's static input scale; BF16 while False.
         self._fp8_output = self._fp8_to_out and self._kernel_gives_fp8_output()
 
+    # A subclass can keep values of its kernel that this class does not know. It takes kernel
+    # rules only when it sets this attribute to True.
+    supports_kernel_overrides = True
+
+    def __init_subclass__(cls, **kwargs) -> None:
+        super().__init_subclass__(**kwargs)
+        if "supports_kernel_overrides" not in cls.__dict__:
+            cls.supports_kernel_overrides = False
+
     def build_kernel(self, attention_config: "AttentionKernelConfig") -> dict:
         """Build the kernel of this layer for ``attention_config`` and return it unbound.
 
         Raises:
             ValueError: The layer cannot run the kernel with the backend that the config names.
+            NotImplementedError: The class of the layer does not take kernel rules.
         """
+        if not self.supports_kernel_overrides:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not yet support attention_config.overrides."
+            )
         bound = {name: self.__dict__[name] for name in self._KERNEL_STATE}
         try:
             config = self._model_config.model_copy(update={"attention": attention_config})

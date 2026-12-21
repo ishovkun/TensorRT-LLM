@@ -328,28 +328,6 @@ def test_vsa_gate_loads_bf16_weights_with_dynamic_quantization(algo: QuantAlgo) 
     torch.testing.assert_close(gate.weight, weight, rtol=0, atol=0)
 
 
-def test_attention_refuses_kernel_rules() -> None:
-    config = _make_model_config()
-    config.skip_create_weights_in_init = True
-    config.attention = AttentionConfig(
-        aliases={"plain": {"backend": "VANILLA"}}, overrides=[{"kernel": "plain"}]
-    )
-    attention = attention_module.MiniMaxH3Attention(
-        model_config=config,
-        hidden_size=128,
-        num_attention_heads=1,
-        attention_head_dim=128,
-        qk_norm_eps=1e-5,
-        layer_idx=0,
-        module_name="transformer_blocks.0.attn",
-    )
-    # The pipeline builds the kernel of each rule with these two methods.
-    with pytest.raises(NotImplementedError, match="MiniMax-H3 does not yet support attention"):
-        attention.build_kernel(config.attention.overrides[0].kernel)
-    with pytest.raises(NotImplementedError, match="MiniMax-H3 does not yet support attention"):
-        attention.bind_kernel({})
-
-
 def test_vsa_direct_construction_validates_quant_exclusions() -> None:
     sage = SageQuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8", q_block_size=1, k_block_size=16)
     config = _make_model_config()

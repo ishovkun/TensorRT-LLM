@@ -566,11 +566,10 @@ The rules have this behavior:
 
 These limits apply:
 
-- Wan runs Video Sparse Attention only as the default kernel. Rules can select other kernels
-  for some layers and steps.
-- FLUX does not select a kernel by a rule on a layer with static CUTEDSL E4M3 attention.
-- LTX-2 does not select a kernel by a rule on a layer with a stage-2 Ulysses topology.
-- MiniMax-H3 does not support `overrides`.
+- The Wan and Cosmos3 models support `overrides`. The load of another model fails with an
+  error when a rule covers one of its attention layers.
+- Video Sparse Attention runs only as the default kernel. Rules can select other kernels for
+  some layers and steps.
 
 ### CPU Offloading
 
