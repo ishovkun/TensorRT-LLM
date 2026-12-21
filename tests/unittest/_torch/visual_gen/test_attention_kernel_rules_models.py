@@ -30,6 +30,7 @@ from tensorrt_llm._torch.visual_gen.attention.backends.sparse.vsa import (
 )
 from tensorrt_llm._torch.visual_gen.config import create_attention_metadata_state
 from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunner, CUDAGraphRunnerConfig
+from tensorrt_llm._torch.visual_gen.kernel_overrides import KernelOverrides, request_kernel_facts
 from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import Cosmos3VFMTransformer
 from tensorrt_llm._torch.visual_gen.models.flux.transformer_flux import FluxTransformer2DModel
 from tensorrt_llm._torch.visual_gen.models.hunyuan_video1_5.transformer_hunyuan_video1_5 import (
@@ -66,11 +67,6 @@ class _Parent:
     """The kernel rules of the parent pipeline, on transformers without a pipeline."""
 
     kernel_overrides = None
-    _kernel_table = None
-    _kernel_row = None
-    _warmup_kernel_facts = None
-    _init_kernel_overrides = BasePipeline._init_kernel_overrides
-    _select_kernels = BasePipeline._select_kernels
     _run_fixed_warmup_pass = BasePipeline._run_fixed_warmup_pass
 
     def _nccl_window_tensor_scope_anchor(self):
@@ -84,7 +80,7 @@ class _Parent:
         attention = next(iter(transformers.values())).model_config.attention
         self.pipeline_config = SimpleNamespace(attention=attention)
         vars(self).update(transformers)
-        self._init_kernel_overrides()
+        self.kernel_overrides = KernelOverrides.from_pipeline(self)
 
 
 def _layers(model) -> dict:
@@ -182,9 +178,9 @@ def test_wan_rule_selects_layers_by_name_number_and_step():
     for block in by_hand.blocks[1:]:
         block.attn1.bind_kernel(block.attn1.build_kernel(AttentionKernelConfig(**QUANT)))
 
-    rules._select_kernels(step=0)
+    rules.kernel_overrides.select(step=0)
     assert torch.equal(_wan_forward(model), _wan_forward(plain))
-    rules._select_kernels(step=1)
+    rules.kernel_overrides.select(step=1)
     quantized = [block.attn1._attn.quant_attention_config is not None for block in model.blocks]
     assert quantized == [False, True, True]
     assert all(block.attn2._attn.quant_attention_config is None for block in model.blocks)
@@ -218,7 +214,7 @@ def test_step_with_the_kernels_of_the_last_call_does_no_work_on_the_layers(monke
     monkeypatch.setattr(attention, "bind_kernel", lambda kernel: (binds.append(1), bind(kernel)))
 
     def quantized(step):
-        rules._select_kernels(step=step)
+        rules.kernel_overrides.select(step=step)
         return attention._attn.quant_attention_config is not None
 
     # Two denoising loops of one request. The second loop continues the step numbers.
@@ -236,7 +232,7 @@ def test_step_with_the_kernels_of_the_last_call_does_no_work_on_the_layers(monke
     # The layers get a kernel only when the kernels change.
     assert len(binds) == 4
     with pytest.raises(ValueError, match="negative"):
-        rules._select_kernels(step=-1)
+        rules.kernel_overrides.select(step=-1)
 
 
 def test_rule_with_vc_attention_adds_its_phase_to_the_graph_key():
@@ -261,8 +257,7 @@ def test_request_facts_give_the_output_and_the_references_of_a_request():
             audio_reference=None,
         )
         vars(params).update(fields)
-        pipeline = SimpleNamespace(default_generation_params=defaults)
-        return BasePipeline._request_kernel_facts(pipeline, params)
+        return request_kernel_facts(params, defaults)
 
     video = {"num_frames": 93}
     assert facts(video)["outputs"] == "video"
@@ -376,7 +371,7 @@ def test_cosmos3_rule_selects_one_tower():
     by_hand = _cosmos3(_attention(backend="VANILLA"))
     outputs, references = [], []
     for step in range(2):
-        rules._select_kernels(step=step)
+        rules.kernel_overrides.select(step=step)
         outputs.append(_cosmos3_forward(model))
         if step == 1:
             layer = by_hand.gen_layers[1].cross_attention
@@ -413,7 +408,8 @@ def _sim(monkeypatch, attention: AttentionConfig, cuda_graphs: bool = False):
     model = sim_tests.build_model("CUDNN")
     pipeline = sim_tests.make_sim_pipeline(model, cuda_graphs=cuda_graphs)
     pipeline.pipeline_config.attention = attention
-    pipeline._init_kernel_overrides()
+    pipeline.kernel_overrides = KernelOverrides.from_pipeline(pipeline)
+    pipeline._check_attention_backend()
     return model, pipeline
 
 

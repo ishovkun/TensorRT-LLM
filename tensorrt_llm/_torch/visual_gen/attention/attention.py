@@ -130,139 +130,11 @@ class Attention(nn.Module):
         self.qk_norm_mode = qk_norm_mode
         self.layer_idx = layer_idx if layer_idx is not None else 0
         self.module_name = self._qualified_module_name(config.component_name, module_name)
-        # Whether to_out takes the FP8 attention output with its static input scale.
         self._fp8_to_out = False
+        self._fp8_qk_mul = math.sqrt(LOG2E / math.sqrt(self.head_dim))
         self._model_config = config
         self._kernel_parallel_args = (enable_sequence_parallel, async_ulysses)
-        self._init_modules(config, eps)
-        self._init_kernel(config)
-        self._kernel = {name: self.__dict__[name] for name in self._KERNEL_STATE}
 
-    # The attributes that hold the attention kernel of the layer.
-    _KERNEL_STATE = (
-        "attn_backend",
-        "sparse_algorithm",
-        "sparse_params",
-        "_quantization_excluded",
-        "_attn",
-        "_bf16_attn",
-        "_masked_attn",
-        "_fp8_qkv_producer",
-    )
-
-    def _init_kernel(
-        self,
-        config: DiffusionModelConfig,
-        by_rule: bool = False,
-        *,
-        override_layers: bool = False,
-        override_steps: bool = False,
-    ) -> None:
-        """Set the attributes in ``_KERNEL_STATE`` for the kernel of ``config.attention``."""
-        enable_sequence_parallel, _ = self._kernel_parallel_args
-        separate_qkv_is_self_attention = self.separate_qkv_is_self_attention
-
-        # Select compute backend (orthogonal to parallelism)
-        vgm = config.visual_gen_mapping
-        cp_size = vgm.cp_size if vgm else 1
-        base_backend = config.attention.backend
-        sparse_config = config.attention.sparse_attention_config
-        sparse_algorithm = getattr(sparse_config, "algorithm", None)
-        is_vsa = sparse_algorithm == "vsa"
-        is_sol = sparse_algorithm == "sol_attn"
-        is_separate_qkv_cross_attention = (
-            self.qkv_mode == QKVMode.SEPARATE_QKV and not separate_qkv_is_self_attention
-        )
-        # A FUSE_KV layer projects K and V from the encoder states when it gets them, so it is
-        # cross-attention as well unless the caller marks it self-attention.
-        is_cross_attention_layer = (
-            self.qkv_mode != QKVMode.FUSE_QKV and not separate_qkv_is_self_attention
-        )
-        quant_attention_config = getattr(config.attention, "quant_attention_config", None)
-        is_deco = (
-            base_backend == "CUTEDSL"
-            and get_quant_algorithm(quant_attention_config) == "deco_attention"
-        )
-        cudnn_fp8_fallback = base_backend == "TRTLLM" and _needs_cudnn_fp8_fallback(
-            config.attention
-        )
-
-        # Cross-attention fallback: every TRTLLM backend and every VSA backend are
-        # self-attention only. The CuTeDSL SOL backend delegates cross-attention per
-        # call instead; see SOLCuTeDSLAttention._can_serve. The trtllm-gen dense FP8
-        # recipe keeps cross-attention in FP8 on cuDNN.
-        # cuDNN takes no key_padding_mask, so cross-attention routed to cuDNN FP8 keeps a
-        # VANILLA backend for calls that pass one.
-        masked_fallback_backend = None
-        if is_separate_qkv_cross_attention and cudnn_fp8_fallback:
-            backend_name = "CUDNN"
-            masked_fallback_backend = "VANILLA"
-            logger.warning_once(
-                f"{type(self).__name__}: TRTLLM per-tensor FP8 attention runs cross-attention "
-                "on CUDNN FP8 (VANILLA for calls with a key_padding_mask).",
-                key=(type(self).__name__, "dense_fp8_cross_attention"),
-            )
-        elif is_separate_qkv_cross_attention and (base_backend == "TRTLLM" or is_vsa):
-            backend_name = "VANILLA"
-            requested = (
-                f"{base_backend} (VSA)"
-                if is_vsa
-                else f"{base_backend} (SOL)"
-                if is_sol
-                else base_backend
-            )
-            # Warn once per (module class, requested, resolved) triple so the
-            # fallback is visible without per-module-instance log spam.
-            logger.warning_once(
-                f"{type(self).__name__}: requested attention backend {requested} does not "
-                f"support qkv_mode=SEPARATE_QKV; falling back to {backend_name}.",
-                key=(type(self).__name__, requested, backend_name),
-            )
-        elif is_cross_attention_layer and is_deco:
-            # DeCo-Attention reads a key padding mask as the prefix of one sequence, so its
-            # cross-attention layers run on VANILLA. The module knows the kind of the layer; the
-            # backend only sees shapes, and a cross-attention call with as many queries as keys
-            # looks like one sequence to it.
-            backend_name = "VANILLA"
-        elif cudnn_fp8_fallback and cp_size > 1 and enable_sequence_parallel:
-            # Attention2D and Ring merge partial results by LSE, which the trtllm-gen dense
-            # FP8 path does not return; cuDNN FP8 runs the same recipe with LSE.
-            backend_name = "CUDNN"
-            logger.warning_once(
-                f"{type(self).__name__}: TRTLLM per-tensor FP8 attention runs on CUDNN FP8 "
-                f"under context parallelism (cp_size={cp_size}).",
-                key=(type(self).__name__, "dense_fp8_context_parallel"),
-            )
-        else:
-            backend_name = base_backend
-
-        # Every sparse algorithm here routes over the whole token sequence, so
-        # none of them can be split across context-parallel ranks.
-        if (is_vsa or is_sol) and cp_size > 1:
-            algorithm_name = "VSA" if is_vsa else "SOL"
-            raise ValueError(
-                f"{algorithm_name} needs the full token sequence per rank, so it is incompatible "
-                f"with context parallelism (Attention2D/Ring, cp_size={cp_size}). Use "
-                f"ulysses or cfg parallelism instead."
-            )
-        self.attn_backend = backend_name
-        self.sparse_algorithm = sparse_algorithm
-        recipe = config.attention.quant_attention_config
-        self._quantization_excluded = recipe is not None and is_quant_excluded(
-            recipe, self.module_name
-        )
-        self._init_kernel_backends(
-            config,
-            by_rule,
-            masked_fallback_backend,
-            override_layers=override_layers,
-            override_steps=override_steps,
-        )
-
-    def _init_modules(self, config: DiffusionModelConfig, eps: float) -> None:
-        """Create the projections, the Q/K norms and the output layer."""
-        enable_sequence_parallel, _ = self._kernel_parallel_args
-        qk_norm_mode = self.qk_norm_mode
         vgm = config.visual_gen_mapping
         ulysses_size = vgm.ulysses_size if vgm else 1
         self.eps = eps
@@ -348,36 +220,141 @@ class Attention(nn.Module):
             ]
         )
 
-    def _init_kernel_backends(
+        self._init_kernel(config)
+        self._kernel = {name: self.__dict__[name] for name in self._KERNEL_STATE}
+
+    _KERNEL_STATE = (
+        "attn_backend",
+        "sparse_algorithm",
+        "sparse_params",
+        "_quantization_excluded",
+        "_attn",
+        "_bf16_attn",
+        "_masked_attn",
+        "_fp8_qkv_producer",
+    )
+
+    def _init_kernel(
         self,
         config: DiffusionModelConfig,
-        by_rule: bool,
-        masked_fallback_backend: Optional[str],
+        by_rule: bool = False,
         *,
         override_layers: bool = False,
         override_steps: bool = False,
     ) -> None:
-        """Create the backends of the kernel that ``_init_kernel`` selects."""
+        """Set the attributes in ``_KERNEL_STATE`` for the kernel of ``config.attention``."""
         enable_sequence_parallel, async_ulysses = self._kernel_parallel_args
-        qk_norm_mode = self.qk_norm_mode
-        backend_name = self.attn_backend
+        separate_qkv_is_self_attention = self.separate_qkv_is_self_attention
+
+        # Select compute backend (orthogonal to parallelism)
         vgm = config.visual_gen_mapping
         ulysses_size = vgm.ulysses_size if vgm else 1
+        cp_size = vgm.cp_size if vgm else 1
+        base_backend = config.attention.backend
         sparse_config = config.attention.sparse_attention_config
+        sparse_algorithm = getattr(sparse_config, "algorithm", None)
+        is_vsa = sparse_algorithm == "vsa"
+        is_sol = sparse_algorithm == "sol_attn"
         is_separate_qkv_cross_attention = (
-            self.qkv_mode == QKVMode.SEPARATE_QKV and not self.separate_qkv_is_self_attention
+            self.qkv_mode == QKVMode.SEPARATE_QKV and not separate_qkv_is_self_attention
         )
-        # The layers share the plan caches of one kernel, and read the step of the component.
+        # A FUSE_KV layer projects K and V from the encoder states when it gets them, so it is
+        # cross-attention as well unless the caller marks it self-attention.
+        is_cross_attention_layer = (
+            self.qkv_mode != QKVMode.FUSE_QKV and not separate_qkv_is_self_attention
+        )
+        quant_attention_config = getattr(config.attention, "quant_attention_config", None)
+        is_deco = (
+            base_backend == "CUTEDSL"
+            and get_quant_algorithm(quant_attention_config) == "deco_attention"
+        )
+        cudnn_fp8_fallback = base_backend == "TRTLLM" and _needs_cudnn_fp8_fallback(
+            config.attention
+        )
+
+        # Cross-attention fallback: every TRTLLM backend and every VSA backend are
+        # self-attention only. The CuTeDSL SOL backend delegates cross-attention per
+        # call instead; see SOLCuTeDSLAttention._can_serve. The trtllm-gen dense FP8
+        # recipe keeps cross-attention in FP8 on cuDNN.
+        # cuDNN takes no key_padding_mask, so cross-attention routed to cuDNN FP8 keeps a
+        # VANILLA backend for calls that pass one.
+        masked_fallback_backend = None
+        if is_separate_qkv_cross_attention and cudnn_fp8_fallback:
+            backend_name = "CUDNN"
+            masked_fallback_backend = "VANILLA"
+            logger.warning_once(
+                f"{type(self).__name__}: TRTLLM per-tensor FP8 attention runs cross-attention "
+                "on CUDNN FP8 (VANILLA for calls with a key_padding_mask).",
+                key=(type(self).__name__, "dense_fp8_cross_attention"),
+            )
+        elif is_separate_qkv_cross_attention and (base_backend == "TRTLLM" or is_vsa):
+            backend_name = "VANILLA"
+            requested = (
+                f"{base_backend} (VSA)"
+                if is_vsa
+                else f"{base_backend} (SOL)"
+                if is_sol
+                else base_backend
+            )
+            # Warn once per (module class, requested, resolved) triple so the
+            # fallback is visible without per-module-instance log spam.
+            logger.warning_once(
+                f"{type(self).__name__}: requested attention backend {requested} does not "
+                f"support qkv_mode=SEPARATE_QKV; falling back to {backend_name}.",
+                key=(type(self).__name__, requested, backend_name),
+            )
+        elif is_cross_attention_layer and is_deco:
+            # DeCo-Attention reads a key padding mask as the prefix of one sequence, so its
+            # cross-attention layers run on VANILLA. The module knows the kind of the layer; the
+            # backend only sees shapes, and a cross-attention call with as many queries as keys
+            # looks like one sequence to it.
+            backend_name = "VANILLA"
+        elif cudnn_fp8_fallback and cp_size > 1 and enable_sequence_parallel:
+            # Attention2D and Ring merge partial results by LSE, which the trtllm-gen dense
+            # FP8 path does not return; cuDNN FP8 runs the same recipe with LSE.
+            backend_name = "CUDNN"
+            logger.warning_once(
+                f"{type(self).__name__}: TRTLLM per-tensor FP8 attention runs on CUDNN FP8 "
+                f"under context parallelism (cp_size={cp_size}).",
+                key=(type(self).__name__, "dense_fp8_context_parallel"),
+            )
+        else:
+            backend_name = base_backend
+
+        # Every sparse algorithm here routes over the whole token sequence, so
+        # none of them can be split across context-parallel ranks.
+        if (is_vsa or is_sol) and cp_size > 1:
+            algorithm_name = "VSA" if is_vsa else "SOL"
+            raise ValueError(
+                f"{algorithm_name} needs the full token sequence per rank, so it is incompatible "
+                f"with context parallelism (Attention2D/Ring, cp_size={cp_size}). Use "
+                f"ulysses or cfg parallelism instead."
+            )
+        if enable_sequence_parallel and is_separate_qkv_cross_attention and vgm is not None:
+            if vgm.ring_size > 1:
+                raise ValueError(
+                    "SEPARATE_QKV cross-attention does not support Ring sequence "
+                    "parallelism; use enable_sequence_parallel=False or Ulysses/Attention2D."
+                )
+
+        self.attn_backend = backend_name
+        self.sparse_algorithm = sparse_algorithm
+        recipe = config.attention.quant_attention_config
+        self._quantization_excluded = recipe is not None and is_quant_excluded(
+            recipe, self.module_name
+        )
+
         metadata_state = None
         if by_rule:
             metadata_state = self._attention_metadata_state.setdefault(
                 ("kernel", config.attention, override_layers, override_steps),
                 ChainMap(create_attention_metadata_state(), self._attention_metadata_state),
             )
+
         # Ulysses (head-sharding) is orthogonal to CP (sequence-sharding), so it
         # composes with pure-Ulysses, Attention2D and async alike, including for
         # SEPARATE_QKV cross-attn. Ring + SEPARATE_QKV is the only unsupported
-        # combination and is rejected below.
+        # combination and is rejected above.
         use_ulysses = ulysses_size > 1 and enable_sequence_parallel
 
         # Compute head counts for the backend
@@ -410,14 +387,6 @@ class Attention(nn.Module):
             sparse_params = sparse_config.to_sparse_params()
         self.sparse_params = sparse_params
 
-        if enable_sequence_parallel and is_separate_qkv_cross_attention and vgm is not None:
-            ring_size = vgm.ring_size
-            if ring_size > 1:
-                raise ValueError(
-                    "SEPARATE_QKV cross-attention does not support Ring sequence "
-                    "parallelism; use enable_sequence_parallel=False or Ulysses/Attention2D."
-                )
-
         self._attn, self._bf16_attn = self._create_attention_backends(
             config,
             num_heads=backend_num_heads,
@@ -447,7 +416,7 @@ class Attention(nn.Module):
             self.qkv_mode == QKVMode.FUSE_QKV
             and self.fuse_qk_norm_rope
             and self.qk_norm
-            and qk_norm_mode == "full"
+            and self.qk_norm_mode == "full"
             and self.tp_size == 1
             and sparse_config is None
             and self.num_attention_heads == self.num_key_value_heads
@@ -456,9 +425,6 @@ class Attention(nn.Module):
                 self.num_attention_heads, self.head_dim
             )
         )
-        # sqrt(softmax_scale * log2(e)) on Q and K: the FP16-softmax kernels take no softmax scale.
-        self._fp8_qk_mul = math.sqrt(LOG2E / math.sqrt(self.head_dim))
-        # The FP8 attention output is quantized with to_out's static input scale; BF16 while False.
         self._fp8_output = self._fp8_to_out and self._kernel_gives_fp8_output()
 
     # A subclass can keep values of its kernel that this class does not know. It takes kernel

@@ -299,7 +299,7 @@ def test_rule_kernel_with_the_settings_of_the_default_kernel_shares_its_compiled
     with torch.inference_mode():
         inputs = torch.randn(1, TOKENS, HIDDEN, dtype=torch.bfloat16).cuda()
         for step in range(2):
-            pipeline._select_kernels(step=step)
+            pipeline.kernel_overrides.select(step=step)
             outputs.append(pipeline.transformer(inputs).clone())
             if step == 0:
                 assert layer.kernel is default
@@ -307,7 +307,7 @@ def test_rule_kernel_with_the_settings_of_the_default_kernel_shares_its_compiled
     assert layer.kernel is not default and layer.attn_backend == "CUTEDSL"
     assert compiled and len(fmha._COMPILE_CACHE) == compiled
     assert torch.equal(outputs[0], outputs[1])
-    pipeline._select_kernels(step=None)
+    pipeline.kernel_overrides.select(step=None)
     assert layer.kernel is default
 
 
@@ -375,7 +375,7 @@ def test_checkpoint_sparse_schedule_fallback_and_precedence():
         blocks=2,
         pretrained_config=ckpt,
     )
-    by_step._select_kernels(step=1)
+    by_step.kernel_overrides.select(step=1)
     assert by_step.transformer.blocks[0].attention.sparse_params is None
     assert by_step.transformer.blocks[1].attention.sparse_params is not None
     assert (

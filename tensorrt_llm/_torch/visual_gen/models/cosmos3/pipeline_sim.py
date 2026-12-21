@@ -491,38 +491,22 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         self._check_attention_backend()
         self._check_decode_device()
 
-    def _init_kernel_overrides(self) -> None:
-        super()._init_kernel_overrides()
-        if self.kernel_overrides is not None:
-            self._check_attention_backend()
-
     def _check_attention_backend(self) -> None:
         """Refuse an attention configuration that cannot attend over the K/V cache, naming
         the setting that rules it out."""
         if self.kernel_overrides is not None:
-            defaults = {variants[0][0]: variants[0][1] for _, variants in self._kernel_layers}
-            for idx, block in enumerate(self._tf.gen_layers):
+            for block in self._tf.gen_layers:
                 layer = block.cross_attention
-                entries = [
-                    ("the default kernel of attention_config", defaults.get(layer, layer.kernel))
-                ]
-                for built in self.kernel_overrides.added_for(
-                    f"transformer.gen_layers.{idx}.cross_attention", "attention_config"
-                ):
-                    entries.append(("the kernel", built[0]))
-                for label, kernel in entries:
-                    for backend in (kernel["_attn"], kernel["_bf16_attn"]):
-                        if backend is None:
-                            continue
-                        if not backend.support_kv_cache():
-                            raise ValueError(
-                                f"{label} does not attend over the K/V cache of Cosmos3 Sim"
-                            )
-                        if not backend.support_kv_cache_page_size(KV_TOKENS_PER_PAGE, layer.dtype):
-                            raise ValueError(
-                                f"{label} has no {KV_TOKENS_PER_PAGE}-token K/V pages of "
-                                f"{layer.dtype} on this GPU"
-                            )
+                for label, backend in self.kernel_overrides.backends_of(layer):
+                    if not backend.support_kv_cache():
+                        raise ValueError(
+                            f"{label} does not attend over the K/V cache of Cosmos3 Sim"
+                        )
+                    if not backend.support_kv_cache_page_size(KV_TOKENS_PER_PAGE, layer.dtype):
+                        raise ValueError(
+                            f"{label} has no {KV_TOKENS_PER_PAGE}-token K/V pages of "
+                            f"{layer.dtype} on this GPU"
+                        )
             return
         attention = self._tf.gen_layers[0].cross_attention
         backend = attention.attn
@@ -1577,10 +1561,12 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 else enumerate(steps.timesteps)
             )
             for i, timestep in step_iter:
-                self._select_kernels(step=i)
+                if self.kernel_overrides is not None:
+                    self.kernel_overrides.select(i)
                 out = tf.forward_causal(x, timestep, **chunk)
                 x = steps.step(i, out.video, x, generator)
-            self._select_kernels(step=None)
+            if self.kernel_overrides is not None:
+                self.kernel_overrides.select(None)
         if commit:
             tf.forward_causal(x, None, clean_pass=True, **chunk)
             kv_cache.commit()
